@@ -6,6 +6,8 @@ and act on it without leaving the panel: answer a decision with one press, mark 
 with a reason, comment, or reopen it. A status bar item (`Items: 1 needs you · 1 active`) keeps the
 counts visible, and a desktop notification tells you when a new question needs you.
 
+![Bot Items Board panel](docs/screenshot-board.png)
+
 - **Zero runtime dependencies.** The worker is plain TypeScript that Orca transpiles. There is no
   `node_modules/` and no build step.
 - **Read path:** the worker runs the `orca` CLI with `execFile`, never a shell, with bounded time
