@@ -1,0 +1,103 @@
+{
+  "manifestVersion": 2,
+  "id": "bot-items-board",
+  "name": "Bot Items Board",
+  "version": "0.1.0",
+  "description": "Live right-sidebar workbench for Orca bots' Items: track open & needs-you items, inspect details, and act via secure per-bot webhook automation.",
+  "author": {
+    "name": "aliuda",
+    "url": "https://github.com/aliuda"
+  },
+  "repository": "https://github.com/aliuda/orca-bot-items-board",
+  "homepage": "https://github.com/aliuda/orca-bot-items-board#readme",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "bot-items",
+        "title": "Bot Items",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "bot-items-board.refresh",
+        "title": "Bot Items: Refresh",
+        "when": "global"
+      },
+      {
+        "id": "bot-items-board.open",
+        "title": "Bot Items: Open Board",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "bot-items-status",
+        "text": "Items: –",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "Bot Items board (click to refresh)",
+        "command": "bot-items-board.open"
+      }
+    ],
+    "settings": [
+      {
+        "key": "defaultBot",
+        "title": "Default bot",
+        "description": "Bot whose Items the board shows first. Leave empty to use the first bot from `orca bot list`.",
+        "type": "string",
+        "default": "",
+        "maxLength": 200,
+        "placeholder": "First bot"
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "Refresh interval (seconds)",
+        "description": "How often the worker re-reads Items for the status bar and the board (5–300). Actions you send are re-checked sooner.",
+        "type": "integer",
+        "default": 15,
+        "minimum": 5,
+        "maximum": 300
+      },
+      {
+        "key": "orcaCliPath",
+        "title": "Orca CLI path",
+        "description": "Optional. Leave empty to use ORCA_CLI_COMMAND, the CLI inside the installed Orca app, or `orca` on PATH.",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024,
+        "placeholder": "Auto-detect"
+      },
+      {
+        "key": "notifyOnNeedsYou",
+        "title": "Notify when an Item needs you",
+        "description": "Show a desktop notification when a new Needs you question appears.",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

@@ -1,0 +1,259 @@
+// Shared test and check fixtures. Shapes mirror real `orca bot ... --json` output; every name,
+// title and URL here is made up.
+import type { CliResult, CliRunner } from './orca-cli'
+import { parseDetail, parseItem } from './orca-cli'
+import { setupCommand } from './items'
+import { emptyCounts, type ItemDetail, type ItemSummary, type Snapshot } from './types'
+
+export const BOT = 'Atlas'
+export const OTHER_BOT = 'Nova'
+export const FAKE_WEBHOOK = 'https://hooks.example.test/webhook/abc123SECRETkey'
+export const T0 = 1_790_000_000_000
+
+export function envelope(result: unknown): string {
+  return JSON.stringify({ id: 'req-1', ok: true, result, _meta: { runtimeId: 'rt-1' } })
+}
+
+export function errorEnvelope(code: string, message: string): string {
+  return JSON.stringify({ id: 'req-1', ok: false, error: { code, message } })
+}
+
+export function rawBots(names: readonly string[] = [BOT]): unknown {
+  return {
+    bots: names.map((name, i) => ({
+      id: `bot-${i}`,
+      name,
+      agent: 'claude',
+      paused: false,
+      linked: [],
+      specialty: 'A helpful test bot.',
+      chats: { count: 1, home: true }
+    })),
+    unreachable: []
+  }
+}
+
+type RawItemInput = {
+  number: number
+  status: string
+  title?: string
+  version?: number
+  lastEventId?: string
+  question?: unknown
+  links?: unknown[]
+  closeNote?: string | null
+  description?: string | null
+  doneMeans?: string | null
+  chatTitle?: string
+  lastActivityAt?: number
+}
+
+export function rawItem(input: RawItemInput): Record<string, unknown> {
+  const closed = input.status === 'done' || input.status === 'canceled'
+  return {
+    uid: `uid-${input.number}`,
+    number: input.number,
+    owner: { botId: 'bot-0', name: BOT },
+    title: input.title ?? `Item ${input.number}`,
+    description: input.description ?? null,
+    doneMeans: input.doneMeans ?? null,
+    status: input.status,
+    chat: { id: 'chat-home', kind: 'home', title: input.chatTitle ?? 'Home' },
+    madeBy: null,
+    question: input.question ?? null,
+    closeNote: input.closeNote ?? null,
+    wait: null,
+    links: input.links ?? [],
+    version: input.version ?? 3,
+    lastEventId: input.lastEventId ?? `e${input.number * 10}`,
+    othersLastEventId: input.lastEventId ?? `e${input.number * 10}`,
+    snoozedUntil: null,
+    lastActivityAt: input.lastActivityAt ?? T0 - input.number * 60_000,
+    createdAt: T0 - 86_400_000,
+    updatedAt: input.lastActivityAt ?? T0 - input.number * 60_000,
+    closedAt: closed ? T0 - 3_600_000 : null
+  }
+}
+
+export const DECISION_QUESTION = 'Ship the migration tonight or wait for the review?'
+
+export function rawQuestion(): unknown {
+  return {
+    eventId: 'e61',
+    text: `Context.\n\n${DECISION_QUESTION}`,
+    gist: 'The reviewer is out until Monday.',
+    decisions: [
+      {
+        question: DECISION_QUESTION,
+        replies: [
+          { label: 'Wait for the review', detail: 'Safer; ships Monday', recommended: true },
+          { label: 'Ship tonight', detail: 'Faster; small rollback risk', recommended: false }
+        ]
+      }
+    ]
+  }
+}
+
+export function dispatchLink(ref: string, state: string, title = `Worker ${ref}`): Record<string, unknown> {
+  return {
+    kind: 'dispatch',
+    ref,
+    latest: null,
+    title,
+    state,
+    host: null,
+    startedAt: T0 - 600_000,
+    settledAt: state === 'working' ? null : T0 - 300_000,
+    report: null,
+    reason: null,
+    pr: null
+  }
+}
+
+/** Item #6 needs you, #7 is in progress, #5 waiting, #4 planned, #3 done, #2 canceled. */
+export function rawItems(overrides: Partial<Record<number, Partial<RawItemInput>>> = {}): Record<string, unknown>[] {
+  const base: RawItemInput[] = [
+    {
+      number: 7,
+      status: 'in_progress',
+      title: 'Build the billing export',
+      links: [
+        dispatchLink('ctx_a1', 'working', 'Implement CSV export'),
+        dispatchLink('ctx_a2', 'completed', 'Design review')
+      ]
+    },
+    {
+      number: 6,
+      status: 'needs_you',
+      title: 'Database migration rollout',
+      version: 14,
+      lastEventId: 'e61',
+      question: rawQuestion(),
+      description: '## Plan\nRun the migration in two phases.',
+      doneMeans: 'Migration applied in production with zero downtime',
+      links: [dispatchLink('ctx_b1', 'failed', 'Dry run on staging')]
+    },
+    { number: 5, status: 'waiting', title: 'Wait for CI on the docs PR' },
+    { number: 4, status: 'planned', title: 'Quarterly dependency upgrade' },
+    { number: 3, status: 'done', title: 'Fix login redirect loop', closeNote: 'Merged and deployed.' },
+    {
+      number: 2,
+      status: 'canceled',
+      title: 'Old dashboard redesign',
+      closeNote: 'Superseded by the new design system.'
+    }
+  ]
+  return base.map((item) => rawItem({ ...item, ...(overrides[item.number] ?? {}) }))
+}
+
+export function rawItemList(items: Record<string, unknown>[], nextCursor?: string): unknown {
+  const counts: Record<string, number> = {}
+  for (const item of items) counts[String(item.status)] = (counts[String(item.status)] ?? 0) + 1
+  return { botId: 'bot-0', botName: BOT, items, counts, ...(nextCursor ? { nextCursor } : {}) }
+}
+
+export function rawShow(item: Record<string, unknown>): unknown {
+  return {
+    item,
+    events: [
+      {
+        id: 'e40',
+        kind: 'made',
+        actor: { kind: 'bot', botId: 'bot-0', chatId: 'chat-home' },
+        data: { title: item.title, status: 'in_progress' },
+        at: T0 - 7_200_000
+      },
+      {
+        id: 'e41',
+        kind: 'linked',
+        actor: { kind: 'bot', botId: 'bot-0', chatId: 'chat-home' },
+        data: { links: ['dispatch:ctx_b1'] },
+        at: T0 - 7_000_000
+      },
+      {
+        id: 'e50',
+        kind: 'commented',
+        actor: { kind: 'owner' },
+        data: { text: 'Please double-check the rollback plan.' },
+        at: T0 - 3_600_000
+      },
+      {
+        id: 'e61',
+        kind: 'status',
+        actor: { kind: 'bot', botId: 'bot-0', chatId: 'chat-home' },
+        data: { from: 'in_progress', to: 'needs_you' },
+        at: T0 - 600_000
+      }
+    ]
+  }
+}
+
+export type Route = (args: readonly string[]) => CliResult | string
+
+export interface FakeRunner extends CliRunner {
+  calls: string[][]
+}
+
+/** A CLI runner answered by `route`; a string answer is stdout with exit code 0. */
+export function fakeRunner(route: Route): FakeRunner {
+  const calls: string[][] = []
+  const runner = (async (args: readonly string[]) => {
+    calls.push([...args])
+    const out = route(args)
+    return typeof out === 'string' ? { stdout: out, stderr: '', exitCode: 0 } : out
+  }) as FakeRunner
+  runner.calls = calls
+  return runner
+}
+
+/** Routes `bot list`, `bot item list` and `bot item show` to the given raw items. */
+export function boardRoute(getItems: () => Record<string, unknown>[], bots: readonly string[] = [BOT]): Route {
+  return (args) => {
+    const [a, b, c, d] = args
+    if (a === 'bot' && b === 'list') return envelope(rawBots(bots))
+    if (a === 'bot' && b === 'item' && c === 'list') return envelope(rawItemList(getItems()))
+    if (a === 'bot' && b === 'item' && c === 'show') {
+      const item = getItems().find((i) => String(i.number) === d)
+      return item ? envelope(rawShow(item)) : errorEnvelope('not_found', `No item ${d} on this computer.`)
+    }
+    return { stdout: '', stderr: `unexpected command: ${args.join(' ')}`, exitCode: 2 }
+  }
+}
+
+export function sampleItems(): ItemSummary[] {
+  return rawItems().map((raw) => parseItem(raw) as ItemSummary)
+}
+
+export function sampleDetail(number: number): ItemDetail {
+  const raw = rawItems().find((i) => i.number === number)
+  if (!raw) throw new Error(`no fixture item ${number}`)
+  return parseDetail(rawShow(raw))
+}
+
+export function sampleSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
+  const items = sampleItems()
+  const counts = emptyCounts()
+  for (const item of items) counts[item.status] += 1
+  counts.open = counts.needs_you + counts.in_progress + counts.waiting + counts.planned
+  counts.closed = counts.done + counts.canceled
+  return {
+    bots: [
+      { name: BOT, agent: 'claude', paused: false },
+      { name: OTHER_BOT, agent: 'codex', paused: false }
+    ],
+    bot: BOT,
+    items,
+    counts,
+    truncated: false,
+    fetchedAt: T0,
+    loading: false,
+    error: null,
+    actionWebhookConfigured: true,
+    actionWebhookPreview: 'https://hooks.example.test/…',
+    pending: [],
+    notices: [],
+    pollIntervalSec: 15,
+    setupCommand: setupCommand(BOT),
+    ...overrides
+  }
+}
