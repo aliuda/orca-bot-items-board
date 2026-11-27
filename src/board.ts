@@ -313,7 +313,7 @@ export class Board {
     for (const pending of this.pending) {
       const item = pending.bot === bot ? byNumber.get(pending.itemNumber) : undefined
       if (item && (item.version > pending.baseVersion || item.lastEventId !== pending.baseLastEventId)) {
-        this.addNotice('success', `#${item.number} updated by the bot after “${pending.summary}”.`)
+        this.addNotice('success', `#${item.number} updated by the bot (${pending.summary}).`)
         continue
       }
       keep.push(pending)
@@ -328,7 +328,7 @@ export class Board {
       if (now - pending.sentAt <= timeout) return true
       this.addNotice(
         'warning',
-        `#${pending.itemNumber}: no item update ${Math.round(timeout / 1000)}s after “${pending.summary}”. The bot may still be working; check its chat.`
+        `#${pending.itemNumber}: no item update ${Math.round(timeout / 1000)}s after your action (${pending.summary}). The bot may still be working; check its chat.`
       )
       return false
     })

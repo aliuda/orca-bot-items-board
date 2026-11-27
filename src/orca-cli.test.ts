@@ -162,6 +162,11 @@ test('parses item detail with readable events', async () => {
       ['status', 'Bot', 'In progress → Needs you']
     ]
   )
+  // Structured fields for the panel's timeline, next to the display text.
+  assert.deepEqual(detail.events[1]?.links, ['dispatch:ctx_b1'])
+  const status = detail.events[3]
+  assert.deepEqual([status?.from, status?.to, status?.note], ['in_progress', 'needs_you', null])
+  assert.equal(detail.events[2]?.from, undefined)
   await assert.rejects(
     showItem(runner, 0),
     (err: unknown) => err instanceof OrcaCliError && err.code === 'invalid_input'

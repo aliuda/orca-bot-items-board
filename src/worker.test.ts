@@ -229,7 +229,7 @@ test('an action is sent, marked pending, probed and cleared when the item moves'
   h.setItems(rawItems({ 6: { status: 'in_progress', question: null, version: 15, lastEventId: 'e70' } }))
   const after = await worker.request('board.refresh', {})
   assert.equal(after.pending.length, 0)
-  assert.match(after.notices[0]?.text ?? '', /#6 updated by the bot after “Answered “Wait for the review””/)
+  assert.match(after.notices[0]?.text ?? '', /^#6 updated by the bot \(Answered “Wait for the review”\)\.$/)
   assert.deepEqual(worker.refusals, [])
 })
 

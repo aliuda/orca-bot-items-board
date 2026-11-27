@@ -1,9 +1,20 @@
 // Mounts the real panel with a stand-in worker (mockHost `requests`) and drives it the way a
 // person would: tabs, search, expanding an item, quick replies and the action forms.
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import { BOT, DECISION_QUESTION, OTHER_BOT, sampleDetail, sampleSnapshot, T0 } from './fixtures'
+import {
+  BOT,
+  DECISION_QUESTION,
+  MR_URL,
+  OTHER_BOT,
+  rawItems,
+  richDetail,
+  sampleDetail,
+  sampleSnapshot,
+  T0
+} from './fixtures'
+import { parseItem } from './orca-cli'
 import * as panel from './panel'
-import type { ActionRequest, ActionResult, Snapshot } from './types'
+import type { ActionRequest, ActionResult, ItemDetail, ItemSummary, Snapshot } from './types'
 
 let view: TestPanel | undefined
 afterEach(async () => {
@@ -11,7 +22,10 @@ afterEach(async () => {
   view = undefined
 })
 
-function fakeWorker(initial: Snapshot = sampleSnapshot(), options: { actionOk?: boolean } = {}) {
+function fakeWorker(
+  initial: Snapshot = sampleSnapshot(),
+  options: { actionOk?: boolean; detail?: (number: number) => ItemDetail } = {}
+) {
   let snap = initial
   const actions: ActionRequest[] = []
   const saves: { bot: string; url: string }[] = []
@@ -29,7 +43,7 @@ function fakeWorker(initial: Snapshot = sampleSnapshot(), options: { actionOk?: 
         snap = { ...snap, bot }
         return snap
       },
-      'board.detail': ({ number }) => sampleDetail(number),
+      'board.detail': ({ number }) => (options.detail ?? sampleDetail)(number),
       'board.action': (input): ActionResult => {
         actions.push(input)
         if (options.actionOk === false) return { ok: false, actionId: null, error: 'HTTP 404', snapshot: snap }
@@ -81,6 +95,9 @@ function clean(v: TestPanel) {
 }
 
 const button = (text: string | RegExp) => ({ role: 'button', text })
+/** The expand control on an item card: an IconButton, so it matches by its accessible name. */
+const opener = (n: number) => ({ role: 'button', label: `Open #${n}` })
+const settings = { role: 'button', label: 'Action Webhook settings' }
 
 test('shows unclosed items by default with KPIs and a needs-you alert', async () => {
   const w = fakeWorker()
@@ -111,7 +128,7 @@ test('filters by tab and searches by #number or keyword', async () => {
   await view.select({ label: 'Item filter' }, 'all')
   await view.type({ label: 'Search items' }, '#7')
   assert.ok(view.find({ text: '#7 Build the billing export' }))
-  assert.equal(view.findAll({ role: 'button', text: /^Open #/ }).length, 1)
+  assert.equal(view.findAll({ role: 'button', label: /^Open #/ }).length, 1)
 
   await view.type({ label: 'Search items' }, 'nothing-matches-this', { replace: true })
   assert.ok(view.find({ type: 'EmptyState', label: 'No matching items' }))
@@ -119,14 +136,14 @@ test('filters by tab and searches by #number or keyword', async () => {
   await view.select({ label: 'Item filter' }, 'needs_you')
   await view.type({ label: 'Search items' }, '', { replace: true })
   assert.ok(view.find({ text: '#6 Database migration rollout' }))
-  assert.equal(view.findAll({ role: 'button', text: /^Open #/ }).length, 1)
+  assert.equal(view.findAll({ role: 'button', label: /^Open #/ }).length, 1)
   clean(view)
 })
 
 test('expands an item and answers a decision with one press', async () => {
   const w = fakeWorker()
   view = await mount(panel, { host: w.host })
-  await view.press(button('Open #6'))
+  await view.press(opener(6))
   assert.ok(view.find({ text: 'Migration applied in production with zero downtime' }))
   assert.ok(view.find({ type: 'Markdown' }))
   assert.ok(view.find({ text: 'Please double-check the rollback plan.' }))
@@ -160,10 +177,12 @@ test('expands an item and answers a decision with one press', async () => {
 test('sends a custom reply', async () => {
   const w = fakeWorker()
   view = await mount(panel, { host: w.host })
-  await view.press(button('Open #6'))
-  assert.equal(view.find(button('Send reply 1'))?.disabled, true)
+  await view.press(opener(6))
+  // One question: the button is just "Send".
+  assert.equal(view.find(button('Send reply 1')), null)
+  assert.equal(view.find(button('Send'))?.disabled, true)
   await view.type({ label: 'Your own reply to question 1' }, 'Ship Monday morning instead')
-  await view.press(button('Send reply 1'))
+  await view.press(button('Send'))
   assert.deepEqual(w.actions[0], {
     bot: BOT,
     action: 'answer_decision',
@@ -177,7 +196,7 @@ test('sends a custom reply', async () => {
 test('Mark done sends the optional note', async () => {
   const w = fakeWorker()
   view = await mount(panel, { host: w.host })
-  await view.press(button('Open #7'))
+  await view.press(opener(7))
   await view.press(button('Mark done'))
   await view.type({ label: 'Done note (optional)' }, 'Exported and verified')
   await view.press(button('Confirm done'))
@@ -188,7 +207,7 @@ test('Mark done sends the optional note', async () => {
 test('Cancel asks for a reason before it can be confirmed', async () => {
   const w = fakeWorker()
   view = await mount(panel, { host: w.host })
-  await view.press(button('Open #7'))
+  await view.press(opener(7))
   await view.press(button('Cancel item'))
   assert.ok(
     view.find({ type: 'Callout', label: 'Cancel #7?' }) ?? view.find({ text: /This closes the item as canceled/ })
@@ -209,7 +228,7 @@ test('Cancel asks for a reason before it can be confirmed', async () => {
 test('Comment sends text and a failed send shows the error', async () => {
   const w = fakeWorker(sampleSnapshot(), { actionOk: false })
   view = await mount(panel, { host: w.host })
-  await view.press(button('Open #7'))
+  await view.press(opener(7))
   await view.press(button('Comment'))
   assert.equal(view.find(button('Send comment'))?.disabled, true)
   await view.type({ label: 'Comment' }, 'Please add a totals row')
@@ -224,7 +243,7 @@ test('Comment sends text and a failed send shows the error', async () => {
 test('closed items offer Reopen instead of Done and Cancel', async () => {
   const w = fakeWorker()
   view = await mount(panel, { host: w.host, persisted: { plugin: { filter: 'closed' } } })
-  await view.press(button('Open #3'))
+  await view.press(opener(3))
   assert.equal(view.find(button('Mark done')), null)
   assert.equal(view.find(button('Cancel item')), null)
   await view.press(button('Reopen'))
@@ -241,7 +260,7 @@ test('without a webhook the setup guide shows and saving one turns actions on', 
   const code = view.find({ type: 'CodeView' })
   assert.match(String(code?.props.code), /orca automations create/)
   assert.match(String(code?.props.code), /--bot 'Atlas'/)
-  await view.press(button('Open #7'))
+  await view.press(opener(7))
   assert.equal(view.find(button('Mark done'))?.disabled, true)
   assert.ok(view.find({ text: /Actions are off until the Action Webhook is set up/ }))
 
@@ -250,8 +269,10 @@ test('without a webhook the setup guide shows and saving one turns actions on', 
   await view.type({ label: 'Action webhook URL' }, 'https://hooks.example.test/webhook/xyz')
   await view.press(button('Save webhook'))
   assert.deepEqual(w.saves, [{ bot: BOT, url: 'https://hooks.example.test/webhook/xyz' }])
-  // The section folds away and shows only the masked origin.
-  assert.equal(view.valueOf({ label: 'Action Webhook' }), false)
+  // The section goes away; the settings button brings it back with only the masked origin.
+  assert.equal(view.find({ label: 'Action Webhook' }), null)
+  await view.press(settings)
+  assert.equal(view.valueOf({ label: 'Action Webhook' }), true)
   assert.equal(view.find({ label: 'Action Webhook' })?.props.description, 'On · https://hooks.example.test/…')
   assert.equal(view.find(button('Mark done'))?.disabled, false)
   assert.ok(view.find({ text: `Action Webhook saved for ${BOT}. Actions are on.` }))
@@ -300,16 +321,114 @@ test('the bot switcher asks the worker to switch', async () => {
 test('a bot switch pushed by the worker drops the old bot’s open item and drafts', async () => {
   const w = fakeWorker()
   view = await mount(panel, { host: w.host })
-  await view.press(button('Open #7'))
+  await view.press(opener(7))
   await view.press(button('Comment'))
   await view.type({ label: 'Comment' }, 'meant for the first bot')
   await view.post('board.updated', { ...w.current(), bot: OTHER_BOT })
   assert.equal(view.find({ label: 'Comment' }), null)
-  assert.ok(view.find(button('Open #7')))
+  assert.ok(view.find(opener(7)))
   // Coming back does not resurrect the old draft.
   await view.post('board.updated', { ...w.current(), bot: BOT })
-  await view.press(button('Open #7'))
+  await view.press(opener(7))
   await view.press(button('Comment'))
   assert.equal(view.valueOf({ label: 'Comment' }), '')
+  clean(view)
+})
+
+test('the needs-you preview shows only while the card is collapsed', async () => {
+  const w = fakeWorker()
+  view = await mount(panel, { host: w.host })
+  assert.ok(view.find({ text: `Needs you: ${DECISION_QUESTION}` }))
+  await view.press(opener(6))
+  assert.equal(view.find({ text: `Needs you: ${DECISION_QUESTION}` }), null)
+  assert.ok(view.find({ text: DECISION_QUESTION }))
+  assert.ok(view.find({ role: 'button', label: 'Hide #6' }))
+  clean(view)
+})
+
+test('the expanded card zones its content, renders Markdown and links, and quiets the timeline', async () => {
+  const w = fakeWorker(sampleSnapshot(), { detail: richDetail })
+  view = await mount(panel, { host: w.host })
+  await view.press(opener(6))
+  for (const label of ['DESCRIPTION', 'WORKERS · 1', 'LINKS', 'ACTIVITY']) assert.ok(view.find({ text: label }), label)
+  assert.ok(view.find({ text: 'Migration applied in production with zero downtime' }))
+
+  // The URL link is a chip and the linked event a link, both with a short label.
+  const links = view.findAll({ type: 'Link' })
+  assert.equal(links.filter((l) => l.props.href === MR_URL && l.text === 'demo-app !42').length, 2)
+  // Worker refs read as the worker's title, not `dispatch:ctx_b1`.
+  assert.ok(view.find({ text: /^Linked Dry run on staging/ }))
+
+  // Comments go through Markdown with headings demoted; no raw Markdown reaches a Text.
+  const comment = () =>
+    view!.findAll({ type: 'Markdown' }).map((m) => String(m.props.content)).find((c) => c.includes('MR 1 created'))
+  assert.match(comment() ?? '', /^\*\*MR 1 created \(`!42`\) and the CI root cause\*\*/)
+  assert.ok(!view.findAll({ type: 'Markdown' }).some((m) => String(m.props.content).includes('###')))
+  assert.deepEqual(
+    view.findAll({ type: 'Text' }).filter((t) => /###|\*\*|\]\(/.test(t.text)),
+    []
+  )
+
+  // The no-op status change is dropped; the real one stays.
+  assert.equal(view.find({ text: /Needs you → Needs you/ }), null)
+  assert.ok(view.find({ text: /^In progress → Needs you/ }))
+
+  // Long comments preview 8 lines, then Show more / Show less.
+  assert.ok(!comment()?.includes('step 10'))
+  await view.press(button('Show more'))
+  assert.ok(comment()?.includes('step 10'))
+  await view.press(button('Show less'))
+  assert.ok(!comment()?.includes('step 10'))
+  clean(view)
+})
+
+test('several questions get numbered Send buttons', async () => {
+  const two = rawItems({
+    6: {
+      question: {
+        eventId: 'e61',
+        gist: null,
+        decisions: [
+          { question: 'First?', replies: [{ label: 'Yes', recommended: true }] },
+          { question: 'Second?', replies: [{ label: 'No', recommended: false }] }
+        ]
+      }
+    }
+  }).map((raw) => parseItem(raw) as ItemSummary)
+  const w = fakeWorker(sampleSnapshot({ items: two }))
+  view = await mount(panel, { host: w.host })
+  await view.press(opener(6))
+  assert.ok(view.find(button('Send reply 1')))
+  assert.ok(view.find(button('Send reply 2')))
+  assert.equal(view.find(button('Send')), null)
+  clean(view)
+})
+
+test('a configured webhook stays hidden until the settings button opens it', async () => {
+  const w = fakeWorker()
+  view = await mount(panel, { host: w.host })
+  assert.equal(view.find({ label: 'Action Webhook' }), null)
+  await view.press(settings)
+  assert.equal(view.valueOf({ label: 'Action Webhook' }), true)
+  await view.press(settings)
+  assert.equal(view.find({ label: 'Action Webhook' }), null)
+  clean(view)
+})
+
+test('only the newest notice from the last two minutes shows', async () => {
+  const now = Date.now()
+  const w = fakeWorker(
+    sampleSnapshot({
+      notices: [
+        { id: 'n3', tone: 'success', text: '#6 updated by the bot (Mark done).', at: now - 1_000 },
+        { id: 'n2', tone: 'success', text: '#7 updated by the bot (Reopen).', at: now - 5_000 },
+        { id: 'n1', tone: 'warning', text: 'An old notice.', at: now - 5 * 60_000 }
+      ]
+    })
+  )
+  view = await mount(panel, { host: w.host })
+  assert.ok(view.find({ text: '#6 updated by the bot (Mark done).' }))
+  assert.equal(view.find({ text: '#7 updated by the bot (Reopen).' }), null)
+  assert.equal(view.find({ text: 'An old notice.' }), null)
   clean(view)
 })

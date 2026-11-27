@@ -257,3 +257,35 @@ export function sampleSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
     ...overrides
   }
 }
+
+export const MR_URL = 'https://git.example.test/team/demo-app/-/merge_requests/42'
+
+/** A bot comment the way bots write them: a heading, bold, code, a link and a long list. */
+export const RICH_COMMENT = [
+  '### MR 1 created (`!42`) and the CI root cause',
+  `- **MR 1**: [demo-app !42](${MR_URL}) (\`open\`, \`Mergeable: true\`)`,
+  '- **MR 2**: waiting on the second branch',
+  ...Array.from({ length: 10 }, (_, i) => `- step ${i + 1}: verified \`job-${i + 1}\` on staging`)
+].join('\n')
+
+/** Item `number`'s detail plus a URL link, a no-op status event, a URL `linked` event and a
+ *  long Markdown comment, for the expanded-card layout. */
+export function richDetail(number = 6): ItemDetail {
+  const base = rawItems().find((i) => i.number === number)
+  if (!base) throw new Error(`no fixture item ${number}`)
+  const raw = {
+    ...base,
+    links: [...(base.links as unknown[]), { kind: 'url', ref: MR_URL, title: null, state: null }]
+  }
+  const bot = { kind: 'bot', botId: 'bot-0', chatId: 'chat-home' }
+  const { events } = rawShow(raw) as { events: unknown[] }
+  return parseDetail({
+    item: raw,
+    events: [
+      ...events,
+      { id: 'e62', kind: 'status', actor: bot, data: { from: 'needs_you', to: 'needs_you' }, at: T0 - 500_000 },
+      { id: 'e63', kind: 'linked', actor: bot, data: { links: [`url:${MR_URL}`] }, at: T0 - 400_000 },
+      { id: 'e64', kind: 'commented', actor: bot, data: { text: RICH_COMMENT }, at: T0 - 300_000 }
+    ]
+  })
+}

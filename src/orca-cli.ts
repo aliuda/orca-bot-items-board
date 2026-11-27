@@ -14,6 +14,7 @@ import {
   type ItemSummary,
   type ItemWorker
 } from './types'
+import { clipMarkdown } from './markdown'
 
 export interface CliResult {
   stdout: string
@@ -44,7 +45,7 @@ export const MAC_APP_CLI_PATH = '/Applications/Orca.app/Contents/Resources/bin/o
 const TITLE_MAX = 300
 const DECISION_TEXT_MAX = 500
 const NOTE_MAX = 600
-const EVENT_TEXT_MAX = 1_500
+const EVENT_TEXT_MAX = 8_000
 const LONG_TEXT_MAX = 12_000
 const DETAIL_EVENTS_MAX = 25
 
@@ -397,13 +398,21 @@ export function parseEvents(raw: unknown): ItemEvent[] {
     if (!isRecord(entry)) continue
     const kind = str(entry.kind) ?? 'event'
     const data = isRecord(entry.data) ? entry.data : {}
-    events.push({
+    const event: ItemEvent = {
       id: str(entry.id) ?? `e${events.length}`,
       kind,
       actor: actorLabel(entry.actor),
       at: num(entry.at),
-      text: clip(eventText(kind, data).trim(), EVENT_TEXT_MAX) ?? ''
-    })
+      text: clipMarkdown(eventText(kind, data).trim(), EVENT_TEXT_MAX) ?? ''
+    }
+    if (kind === 'status') {
+      event.from = normalizeStatus(data.from)
+      event.to = normalizeStatus(data.to)
+      event.note = clip(str(data.note) ?? str(data.cause), NOTE_MAX)
+    } else if (kind === 'linked' && Array.isArray(data.links)) {
+      event.links = data.links.filter((l): l is string => typeof l === 'string')
+    }
+    events.push(event)
   }
   return events.slice(-DETAIL_EVENTS_MAX)
 }
@@ -425,8 +434,8 @@ export function parseDetail(result: unknown): ItemDetail {
   })
   return {
     ...summary,
-    description: clip(str(rawItem.description), LONG_TEXT_MAX),
-    doneMeans: clip(str(rawItem.doneMeans), LONG_TEXT_MAX),
+    description: clipMarkdown(str(rawItem.description), LONG_TEXT_MAX),
+    doneMeans: clipMarkdown(str(rawItem.doneMeans), LONG_TEXT_MAX),
     links,
     events: parseEvents(isRecord(result) ? result.events : undefined)
   }

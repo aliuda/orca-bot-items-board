@@ -63,7 +63,15 @@ export interface ItemEvent {
   kind: string
   actor: string
   at: number | null
+  /** Display text (Markdown for comments); kept for older panels and plain readers. */
   text: string
+  /** `status` events: the transition, when the CLI names known statuses. */
+  from?: ItemStatus | null
+  to?: ItemStatus | null
+  /** `status` events: the note or cause, if any. */
+  note?: string | null
+  /** `linked` events: the raw refs, e.g. `url:https://…` or `dispatch:ctx_…`. */
+  links?: string[]
 }
 
 export interface ItemDetail extends ItemSummary {

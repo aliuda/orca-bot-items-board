@@ -14,6 +14,7 @@ import {
   Heading,
   IconButton,
   Input,
+  Link,
   Markdown,
   plugin,
   read,
@@ -30,15 +31,18 @@ import {
   Text,
   Textarea,
   update,
+  type OrcaNode,
   type PanelContext
 } from 'orca'
 import { FILTERS, STATUS_META, filterCount, filterItems, workerTone, type FilterKey, type Tone } from './items'
+import { demoteHeadings, linkLabel, previewMarkdown, urlOfRef } from './markdown'
 import './protocol'
 import {
   isOpenStatus,
   type ActionKind,
   type ActionRequest,
   type ItemDetail,
+  type ItemEvent,
   type ItemSummary,
   type Snapshot
 } from './types'
@@ -49,6 +53,13 @@ type DetailState = { loading: boolean; data: ItemDetail | null; error: string | 
 
 const MAX_CARDS = 80
 const EVENTS_SHOWN = 6
+const PREVIEW_CHARS = 600
+const PREVIEW_LINES = 8
+/** Notices are news: show only the newest one, and only for two minutes. */
+const NOTICE_TTL_MS = 120_000
+const NOTICES_SHOWN = 1
+/** Events shown as one quiet line; every other kind is a comment bubble. */
+const MICRO_EVENTS = new Set(['status', 'linked', 'made'])
 
 // ---------- state ----------
 
@@ -65,6 +76,8 @@ const modes = atom<Record<string, ActionMode>>({})
 const drafts = atom<Record<string, string>>('drafts', {})
 const busy = atom<Record<string, boolean>>({})
 const messages = atom<Record<string, Message>>({})
+/** Comment bubbles opened past their preview, by `${item}:${eventId}`. */
+const openEvents = atom<Record<string, boolean>>({})
 const webhookDraft = atom('')
 const webhookMessage = atom<Message | null>(null)
 const savingWebhook = atom(false)
@@ -74,7 +87,11 @@ function errorText(err: unknown): string {
   return String(err)
 }
 
-function patch<T>(target: typeof details | typeof modes | typeof busy | typeof messages, key: string, value: T): void {
+function patch<T>(
+  target: typeof details | typeof modes | typeof busy | typeof messages | typeof openEvents,
+  key: string,
+  value: T
+): void {
   update(target as never, (prev: Record<string, T>) => ({ ...prev, [key]: value }))
 }
 
@@ -104,6 +121,7 @@ function applySnapshot(next: Snapshot): void {
     set(drafts, {})
     set(messages, {})
     set(busy, {})
+    set(openEvents, {})
     return
   }
   const open = read(expanded)
@@ -272,7 +290,13 @@ function header(snap: Snapshot) {
 
 function kpi(label: string, value: number, tone: Tone) {
   return (
-    <Box key={`kpi-${label}`} border={value > 0 && tone !== 'neutral' ? tone : true} radius="md" padding="xs">
+    <Box
+      key={`kpi-${label}`}
+      background="muted"
+      border={value > 0 && tone === 'warning' ? 'warning' : undefined}
+      radius="md"
+      padding="xs"
+    >
       <Stack gap="none">
         <Text weight="semibold" tone={value > 0 ? tone : 'neutral'}>
           {String(value)}
@@ -309,62 +333,67 @@ function setupSection(snap: Snapshot) {
   const open = read(setupOpen) ?? !configured
   const message = read(webhookMessage)
   const saving = read(savingWebhook)
+  // Once set up, the section stays out of the way until the settings button asks for it.
+  const shown = !configured || open
+  if (!shown && !message) return null
   return (
     <Stack gap="xs">
-      <Collapsible
-        title="Action Webhook"
-        description={configured ? `On · ${snap.actionWebhookPreview ?? ''}` : 'Not set up · actions are off'}
-        open={open}
-        onChange={(next) => set(setupOpen, next)}
-      >
-        <Stack gap="sm">
-          {configured ? (
-            <Text size="sm">{`Actions go to ${snap.bot}'s webhook automation (${snap.actionWebhookPreview ?? ''}). Paste a new URL to replace it.`}</Text>
-          ) : (
-            <Stack gap="xs">
-              <Text size="sm" weight="medium">{`Turn on actions for ${snap.bot} in two steps:`}</Text>
-              <Text size="sm">1. Run this once in a terminal. It creates a webhook automation for the bot:</Text>
-              {snap.setupCommand ? (
-                <CodeView code={snap.setupCommand} language="bash" wrap label="Setup command" />
-              ) : null}
-              <Text size="sm">2. On the new automation's card in Orca, press Copy URL and paste it here.</Text>
-            </Stack>
-          )}
-          <Input
-            label="Action webhook URL"
-            type="password"
-            placeholder="https://…"
-            value={read(webhookDraft)}
-            onChange={(value) => set(webhookDraft, value)}
-            onSubmit={() => void saveWebhook(false)}
-          />
-          <Row gap="xs" wrap>
-            <Button
-              size="sm"
-              icon="check"
-              disabled={saving || !read(webhookDraft).trim()}
-              onPress={() => saveWebhook(false)}
-            >
-              Save webhook
-            </Button>
+      {shown ? (
+        <Collapsible
+          title="Action Webhook"
+          description={configured ? `On · ${snap.actionWebhookPreview ?? ''}` : 'Not set up · actions are off'}
+          open={open}
+          onChange={(next) => set(setupOpen, next)}
+        >
+          <Stack gap="sm">
             {configured ? (
+              <Text size="sm">{`Actions go to ${snap.bot}'s webhook automation (${snap.actionWebhookPreview ?? ''}). Paste a new URL to replace it.`}</Text>
+            ) : (
+              <Stack gap="xs">
+                <Text size="sm" weight="medium">{`Turn on actions for ${snap.bot} in two steps:`}</Text>
+                <Text size="sm">1. Run this once in a terminal. It creates a webhook automation for the bot:</Text>
+                {snap.setupCommand ? (
+                  <CodeView code={snap.setupCommand} language="bash" wrap label="Setup command" />
+                ) : null}
+                <Text size="sm">2. On the new automation's card in Orca, press Copy URL and paste it here.</Text>
+              </Stack>
+            )}
+            <Input
+              label="Action webhook URL"
+              type="password"
+              placeholder="https://…"
+              value={read(webhookDraft)}
+              onChange={(value) => set(webhookDraft, value)}
+              onSubmit={() => void saveWebhook(false)}
+            />
+            <Row gap="xs" wrap>
               <Button
                 size="sm"
-                variant="ghost"
-                tone="danger"
-                icon="delete"
-                disabled={saving}
-                onPress={() => saveWebhook(true)}
+                icon="check"
+                disabled={saving || !read(webhookDraft).trim()}
+                onPress={() => saveWebhook(false)}
               >
-                Remove
+                Save webhook
               </Button>
-            ) : null}
-          </Row>
-          <Text size="xs" muted>
-            The URL is stored encrypted in this plugin's secrets. It is never shown again or written to logs.
-          </Text>
-        </Stack>
-      </Collapsible>
+              {configured ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  tone="danger"
+                  icon="delete"
+                  disabled={saving}
+                  onPress={() => saveWebhook(true)}
+                >
+                  Remove
+                </Button>
+              ) : null}
+            </Row>
+            <Text size="xs" muted>
+              The URL is stored encrypted in this plugin's secrets. It is never shown again or written to logs.
+            </Text>
+          </Stack>
+        </Collapsible>
+      ) : null}
       {message ? (
         <Text tone={message.tone} size="sm">
           {message.text}
@@ -385,8 +414,9 @@ function workerBadges(item: ItemSummary) {
 function decisionsBlock(item: ItemSummary, canAct: boolean) {
   const question = item.question
   if (item.status !== 'needs_you' || !question) return null
+  const single = question.decisions.length === 1
   return (
-    <Box border="warning" radius="md" padding="sm">
+    <Box border="warning" background="warning" radius="md" padding="sm">
       <Stack gap="sm">
         <Text weight="semibold" tone="warning">
           Needs your decision
@@ -424,29 +454,32 @@ function decisionsBlock(item: ItemSummary, canAct: boolean) {
                   ) : null}
                 </Stack>
               ))}
-              <Input
-                label={`Your own reply to question ${qi + 1}`}
-                labelHidden
-                placeholder="Or write your own reply…"
-                value={reply}
-                disabled={!canAct}
-                onChange={(value) => setDraft(replyKey, value)}
-                onSubmit={() =>
-                  reply.trim()
-                    ? sendAction(item, 'answer_decision', { decisionQuestion: decision.question, replyText: reply })
-                    : undefined
-                }
-              />
-              <Row justify="end">
+              <Row gap="xs" align="center">
+                <Box grow>
+                  <Input
+                    label={`Your own reply to question ${qi + 1}`}
+                    labelHidden
+                    placeholder="Or write your own reply…"
+                    value={reply}
+                    disabled={!canAct}
+                    onChange={(value) => setDraft(replyKey, value)}
+                    onSubmit={() =>
+                      reply.trim()
+                        ? sendAction(item, 'answer_decision', { decisionQuestion: decision.question, replyText: reply })
+                        : undefined
+                    }
+                  />
+                </Box>
                 <Button
-                  size="xs"
+                  size="sm"
                   variant="outline"
+                  icon="upload"
                   disabled={!canAct || !reply.trim()}
                   onPress={() =>
                     sendAction(item, 'answer_decision', { decisionQuestion: decision.question, replyText: reply })
                   }
                 >
-                  {`Send reply ${qi + 1}`}
+                  {single ? 'Send' : `Send reply ${qi + 1}`}
                 </Button>
               </Row>
             </Stack>
@@ -593,37 +626,40 @@ function actionBar(item: ItemSummary, snap: Snapshot, isPending: boolean) {
           Actions unlock once the bot updates this item.
         </Text>
       ) : null}
-      <Row gap="xs" wrap>
-        {open ? (
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Row gap="xs" wrap align="center">
+          {open ? (
+            <Button
+              size="sm"
+              variant={mode === 'done' ? 'solid' : 'outline'}
+              icon="check"
+              disabled={!canAct}
+              onPress={() => choose('done')}
+            >
+              Mark done
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant={mode === 'reopen' ? 'solid' : 'outline'}
+              icon="refresh"
+              disabled={!canAct}
+              onPress={() => choose('reopen')}
+            >
+              Reopen
+            </Button>
+          )}
           <Button
             size="sm"
-            variant={mode === 'done' ? 'solid' : 'outline'}
-            icon="check"
+            variant={mode === 'comment' ? 'solid' : 'outline'}
+            icon="edit"
             disabled={!canAct}
-            onPress={() => choose('done')}
+            onPress={() => choose('comment')}
           >
-            Mark done
+            Comment
           </Button>
-        ) : (
-          <Button
-            size="sm"
-            variant={mode === 'reopen' ? 'solid' : 'outline'}
-            icon="refresh"
-            disabled={!canAct}
-            onPress={() => choose('reopen')}
-          >
-            Reopen
-          </Button>
-        )}
-        <Button
-          size="sm"
-          variant={mode === 'comment' ? 'solid' : 'outline'}
-          icon="edit"
-          disabled={!canAct}
-          onPress={() => choose('comment')}
-        >
-          Comment
-        </Button>
+          {sending ? <Spinner label="Sending" labelHidden /> : null}
+        </Row>
         {open ? (
           <Button
             size="sm"
@@ -636,7 +672,6 @@ function actionBar(item: ItemSummary, snap: Snapshot, isPending: boolean) {
             Cancel item
           </Button>
         ) : null}
-        {sending ? <Spinner label="Sending" labelHidden /> : null}
       </Row>
       {actionForm(item, mode, canAct)}
       {message ? (
@@ -648,12 +683,166 @@ function actionBar(item: ItemSummary, snap: Snapshot, isPending: boolean) {
   )
 }
 
+function zoneLabel(text: string) {
+  return (
+    <Text size="xs" weight="semibold" muted>
+      {text}
+    </Text>
+  )
+}
+
+/** A link ref as people read it: a worker's title, or the ref without its `kind:` prefix. */
+function refLabel(ref: string, item: ItemSummary): string {
+  const colon = ref.indexOf(':')
+  const kind = colon > 0 ? ref.slice(0, colon) : ''
+  const id = colon > 0 ? ref.slice(colon + 1) : ref
+  if (kind === 'dispatch') return item.workers.find((w) => w.ref === id)?.title ?? `worker ${id}`
+  return id
+}
+
+function linkChip(key: string, url: string, label: string) {
+  return (
+    <Box key={key} border radius="full" paddingX="sm">
+      <Link href={url}>{label}</Link>
+    </Box>
+  )
+}
+
+/** A status event that changed nothing (`Needs you → Needs you`, no note) is noise. */
+function isNoise(e: ItemEvent): boolean {
+  return e.kind === 'status' && e.from != null && e.from === e.to && !e.note
+}
+
+function eventTime(e: ItemEvent) {
+  return e.at !== null ? <RelativeTime at={e.at} format="short" /> : null
+}
+
+function microEvent(e: ItemEvent, item: ItemSummary) {
+  const refs = e.kind === 'linked' ? (e.links ?? []) : []
+  const body: OrcaNode =
+    refs.length > 0
+      ? [
+          'Linked ',
+          ...refs.map((ref, i) => {
+            const url = urlOfRef(ref)
+            const sep = i > 0 ? ', ' : ''
+            if (!url) return `${sep}${refLabel(ref, item)}`
+            return [
+              sep,
+              <Link key={`l-${i}`} href={url}>
+                {linkLabel(url)}
+              </Link>
+            ]
+          })
+        ]
+      : e.text
+  return (
+    <Text key={`ev-${e.id}`} size="xs" muted>
+      {body}
+      {` · ${e.actor}`}
+      {e.at !== null ? ' · ' : ''}
+      {eventTime(e)}
+    </Text>
+  )
+}
+
+function commentBubble(e: ItemEvent, item: ItemSummary) {
+  const key = `${item.number}:${e.id}`
+  const open = read(openEvents)[key] === true
+  const preview = previewMarkdown(e.text, PREVIEW_CHARS, PREVIEW_LINES)
+  return (
+    <Box key={`ev-${e.id}`} background="muted" radius="md" padding="sm" gap="xs">
+      <Text size="xs" muted>
+        {`${e.actor} · ${e.kind}`}
+        {e.at !== null ? ' · ' : ''}
+        {eventTime(e)}
+      </Text>
+      {e.text ? <Markdown content={demoteHeadings(open ? e.text : preview.text)} /> : null}
+      {preview.clipped ? (
+        <Row justify="end">
+          <Button
+            size="xs"
+            variant="ghost"
+            icon={open ? 'collapse' : 'expand'}
+            onPress={() => patch(openEvents, key, !open)}
+          >
+            {open ? 'Show less' : 'Show more'}
+          </Button>
+        </Row>
+      ) : null}
+    </Box>
+  )
+}
+
+function specZone(data: ItemDetail) {
+  if (!data.description && !data.doneMeans) return null
+  return (
+    <Stack gap="xs">
+      {data.description ? zoneLabel('DESCRIPTION') : null}
+      {data.description ? <Markdown content={demoteHeadings(data.description)} /> : null}
+      {data.doneMeans ? (
+        <Callout tone="success" icon="check" title="Done means">
+          <Markdown content={demoteHeadings(data.doneMeans)} />
+        </Callout>
+      ) : null}
+    </Stack>
+  )
+}
+
+function executionZone(item: ItemSummary, data: ItemDetail | null) {
+  const refs = (data?.links ?? []).filter((l) => l.kind !== 'dispatch')
+  if (item.workers.length === 0 && refs.length === 0) return null
+  return (
+    <Stack gap="xs">
+      {item.workers.length > 0 ? zoneLabel(`WORKERS · ${item.workers.length}`) : null}
+      {item.workers.map((w) => (
+        <Row key={`wk-${w.ref}`} gap="xs" align="start">
+          <Badge tone={workerTone(w.state)}>{w.state}</Badge>
+          <Text size="sm" truncate>
+            {w.title}
+          </Text>
+        </Row>
+      ))}
+      {refs.length > 0 ? zoneLabel('LINKS') : null}
+      {refs.length > 0 ? (
+        <Row gap="xs" wrap>
+          {refs.map((l, i) => {
+            const url = urlOfRef(l.ref)
+            return url ? (
+              linkChip(`lk-${i}`, url, l.title ?? linkLabel(url))
+            ) : (
+              <Badge key={`lk-${i}`} tone="neutral">
+                {l.title ?? refLabel(l.ref, item)}
+              </Badge>
+            )
+          })}
+        </Row>
+      ) : null}
+    </Stack>
+  )
+}
+
+function activityZone(item: ItemSummary, data: ItemDetail | null) {
+  const events = (data?.events ?? [])
+    .filter((e) => !isNoise(e))
+    .slice(-EVENTS_SHOWN)
+    .reverse()
+  if (events.length === 0) return null
+  return (
+    <Stack gap="xs">
+      {zoneLabel('ACTIVITY')}
+      {events.map((e) => (MICRO_EVENTS.has(e.kind) ? microEvent(e, item) : commentBubble(e, item)))}
+    </Stack>
+  )
+}
+
 function detailView(item: ItemSummary, snap: Snapshot, isPending: boolean) {
   const state = read(details)[String(item.number)]
   const data = state?.data ?? null
-  const events = data ? data.events.slice(-EVENTS_SHOWN).reverse() : []
+  // Zones (d) spec, (e) execution, (f) activity, each behind a Separator when present.
+  const zones = [data ? specZone(data) : null, executionZone(item, data), activityZone(item, data)]
   return (
-    <Stack gap="sm">
+    <Stack gap="md">
       <Separator />
       {actionBar(item, snap, isPending)}
       {state?.loading && !data ? <Skeleton lines={3} label="Loading details" /> : null}
@@ -665,62 +854,9 @@ function detailView(item: ItemSummary, snap: Snapshot, isPending: boolean) {
           </Button>
         </Row>
       ) : null}
-      {data?.description ? (
-        <Stack gap="xs">
-          <Text size="xs" weight="semibold" muted>
-            Description
-          </Text>
-          <Markdown content={data.description} />
-        </Stack>
-      ) : null}
-      {data?.doneMeans ? (
-        <Stack gap="xs">
-          <Text size="xs" weight="semibold" muted>
-            Done means
-          </Text>
-          <Text size="sm">{data.doneMeans}</Text>
-        </Stack>
-      ) : null}
-      {item.workers.length > 0 ? (
-        <Stack gap="xs">
-          <Text size="xs" weight="semibold" muted>
-            {`Workers (${item.workers.length})`}
-          </Text>
-          {item.workers.map((w) => (
-            <Row key={`wk-${w.ref}`} gap="xs" align="start">
-              <Badge tone={workerTone(w.state)}>{w.state}</Badge>
-              <Text size="sm" truncate>
-                {w.title}
-              </Text>
-            </Row>
-          ))}
-        </Stack>
-      ) : null}
-      {data && data.links.length > item.workers.length ? (
-        <Text size="xs" muted>
-          {`Links: ${data.links
-            .filter((l) => l.kind !== 'dispatch')
-            .map((l) => l.title ?? l.ref)
-            .join(', ')}`}
-        </Text>
-      ) : null}
-      {events.length > 0 ? (
-        <Stack gap="xs">
-          <Text size="xs" weight="semibold" muted>
-            Recent activity
-          </Text>
-          {events.map((e) => (
-            <Stack key={`ev-${e.id}`} gap="none">
-              <Text size="xs" muted>
-                {`${e.actor} · ${e.kind}`}
-                {e.at !== null ? ' · ' : ''}
-                {e.at !== null ? <RelativeTime at={e.at} /> : null}
-              </Text>
-              <Text size="sm">{e.text.length > 400 ? `${e.text.slice(0, 399)}…` : e.text}</Text>
-            </Stack>
-          ))}
-        </Stack>
-      ) : null}
+      {zones.flatMap((zone, i) =>
+        zone ? [<Separator key={`sep-${i}`} />, <Box key={`zone-${i}`}>{zone}</Box>] : []
+      )}
     </Stack>
   )
 }
@@ -731,49 +867,56 @@ function itemCard(item: ItemSummary, snap: Snapshot) {
   const pending = snap.pending.find((p) => p.itemNumber === item.number)
   const firstQuestion = item.question?.decisions[0]?.question ?? item.question?.gist ?? null
   return (
-    <Box key={`item-${item.number}`} border={item.status === 'needs_you' ? 'warning' : true} radius="md" padding="sm">
-      <Stack gap="xs">
+    <Box
+      key={`item-${item.number}`}
+      border={item.status === 'needs_you' ? 'warning' : true}
+      background="card"
+      radius="lg"
+      padding="sm"
+      paddingX="md"
+      gap="xs"
+    >
+      <Row justify="between" align="start" gap="xs">
         <Text weight="semibold">{`#${item.number} ${item.title}`}</Text>
-        <Row gap="xs" wrap align="center">
-          <Badge tone={meta.tone}>{meta.label}</Badge>
-          {pending ? <Badge tone="accent">Pending bot update…</Badge> : null}
-          {item.chatTitle ? <Badge tone="neutral">{item.chatTitle}</Badge> : null}
-          {workerBadges(item)}
-        </Row>
-        {item.status === 'needs_you' && firstQuestion ? (
-          <Text tone="warning" size="sm">
-            {`Needs you: ${firstQuestion}`}
+        <IconButton
+          icon={isOpen ? 'collapse' : 'expand'}
+          label={isOpen ? `Hide #${item.number}` : `Open #${item.number}`}
+          variant="ghost"
+          size="sm"
+          onPress={() => toggleExpanded(item.number)}
+        />
+      </Row>
+      <Row gap="xs" wrap align="center">
+        <Badge tone={meta.tone}>{meta.label}</Badge>
+        {pending ? <Badge tone="accent">Pending bot update…</Badge> : null}
+        {item.chatTitle ? <Badge tone="neutral">{item.chatTitle}</Badge> : null}
+        {workerBadges(item)}
+        {item.lastActivityAt !== null ? (
+          <Text size="xs" muted>
+            {'Active '}
+            <RelativeTime at={item.lastActivityAt} format="short" />
           </Text>
         ) : null}
-        {pending ? (
-          <Text size="xs" muted>
-            {`${pending.summary} sent `}
-            <RelativeTime at={pending.sentAt} />
-            {'; waiting for the bot to update the item.'}
-          </Text>
-        ) : null}
-        {item.waitNote ? <Text size="xs" muted>{`Waiting on: ${item.waitNote}`}</Text> : null}
-        {item.closeNote && !isOpenStatus(item.status) ? (
-          <Text size="xs" muted>
-            {item.closeNote}
-          </Text>
-        ) : null}
-        <Row justify="between" align="center">
-          <Text size="xs" muted>
-            {item.lastActivityAt !== null ? 'Active ' : ''}
-            {item.lastActivityAt !== null ? <RelativeTime at={item.lastActivityAt} /> : null}
-          </Text>
-          <Button
-            size="xs"
-            variant="ghost"
-            icon={isOpen ? 'collapse' : 'expand'}
-            onPress={() => toggleExpanded(item.number)}
-          >
-            {isOpen ? `Hide #${item.number}` : `Open #${item.number}`}
-          </Button>
-        </Row>
-        {isOpen ? detailView(item, snap, pending !== undefined) : null}
-      </Stack>
+      </Row>
+      {!isOpen && item.status === 'needs_you' && firstQuestion ? (
+        <Text tone="warning" size="sm" truncate>
+          {`Needs you: ${firstQuestion}`}
+        </Text>
+      ) : null}
+      {pending ? (
+        <Text size="xs" muted>
+          {`${pending.summary} sent `}
+          <RelativeTime at={pending.sentAt} />
+          {'; waiting for the bot to update the item.'}
+        </Text>
+      ) : null}
+      {item.waitNote ? <Text size="xs" muted>{`Waiting on: ${item.waitNote}`}</Text> : null}
+      {item.closeNote && !isOpenStatus(item.status) ? (
+        <Text size="xs" muted>
+          {item.closeNote}
+        </Text>
+      ) : null}
+      {isOpen ? detailView(item, snap, pending !== undefined) : null}
     </Box>
   )
 }
@@ -800,7 +943,7 @@ function itemList(snap: Snapshot, active: FilterKey) {
   }
   const shown = visible.slice(0, MAX_CARDS)
   return (
-    <Stack gap="sm">
+    <Stack gap="md">
       {shown.map((item) => itemCard(item, snap))}
       {visible.length > shown.length ? (
         <Text size="xs" muted>{`Showing ${shown.length} of ${visible.length}. Search to narrow it down.`}</Text>
@@ -838,6 +981,11 @@ function listSection(snap: Snapshot) {
 }
 
 // ---------- panel ----------
+
+function visibleNotices(snap: Snapshot) {
+  const now = Date.now()
+  return snap.notices.filter((n) => now - n.at < NOTICE_TTL_MS).slice(0, NOTICES_SHOWN)
+}
 
 export default function Panel() {
   const snap = read(snapshot)
@@ -880,7 +1028,7 @@ export default function Panel() {
           </Stack>
         </Callout>
       ) : null}
-      {snap.notices.map((n) => (
+      {visibleNotices(snap).map((n) => (
         <Text key={`notice-${n.id}`} size="xs" tone={n.tone}>
           {n.text}
         </Text>
