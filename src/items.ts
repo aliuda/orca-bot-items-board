@@ -21,9 +21,10 @@ export type Tone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
  *   Text, Box border, Box background: success green (#86efac dark, #147638 light; border at 25%,
  *     tint at 10%), warning amber (#eab308 dark, #ca8a04 light; full border, 14% tint), danger red
  *     (12% tint), accent = primary (12% tint), neutral = theme hairline / muted surface.
- * There is no blue or info tone. So: amber = needs you, green = live work (in progress, running
- * workers), red = failure; closed or idle states are quiet hairline pills; and `accent` is never
- * used for a pill, because it renders as a stark white block in the dark theme.
+ * There is no blue or info tone. So: amber = needs you (and nothing else), green = live work
+ * (running workers, the In progress KPI lane, cards with a running worker), red = failure; item
+ * statuses other than needs you are hairline pills told apart by glyph and brightness; and `accent`
+ * is never used for a pill, because it renders as a stark white block in the dark theme.
  */
 
 /** How a small status pill is drawn: Orca's own Badge, or a hairline pill with a glyph. */
@@ -49,6 +50,7 @@ export interface StatusMeta {
 
 export const STATUS_META: Record<ItemStatus, StatusMeta> = {
   needs_you: { label: 'Needs you', tone: 'warning', glyph: '●', rank: 0 },
+  // Its KPI lane stays green (open, moving work); its item pill is neutral (see statusChip).
   in_progress: { label: 'In progress', tone: 'success', glyph: '◐', rank: 1 },
   waiting: { label: 'Waiting', tone: 'neutral', glyph: '◷', rank: 2 },
   planned: { label: 'Planned', tone: 'neutral', glyph: '○', rank: 3 },
@@ -57,18 +59,19 @@ export const STATUS_META: Record<ItemStatus, StatusMeta> = {
 }
 
 /**
- * The item status pill. Open work uses Orca's dotted outline Badges (amber needs you, green in
- * progress) or a filled grey Badge (waiting); planned and closed items are quiet hairline pills
- * (done with a green check, canceled muted) so they never compete with open work.
+ * The item status pill. Only needs you is a coloured Badge (amber dotted outline). In progress is
+ * a calm hairline pill with a half-filled ◐ in full foreground colour: it sits right beside the
+ * green, tinted "N working" Spinner pill, so it must not be green itself, and its bright text keeps
+ * it a step above the muted waiting ◷, planned ○ and canceled ✕ pills. Done keeps a green check.
+ * No status is a filled grey Badge any more, so none can be mistaken for the chat Badge ("Home").
  */
 export function statusChip(status: ItemStatus): ChipSpec {
   const meta = STATUS_META[status]
   switch (status) {
     case 'needs_you':
-    case 'in_progress':
       return { kind: 'badge', tone: meta.tone, text: meta.label }
-    case 'waiting':
-      return { kind: 'badge', tone: 'neutral', text: meta.label }
+    case 'in_progress':
+      return { kind: 'pill', tone: 'neutral', glyph: meta.glyph, text: meta.label }
     case 'done':
       return { kind: 'pill', tone: 'success', glyph: meta.glyph, text: meta.label }
     default:

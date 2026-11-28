@@ -508,8 +508,23 @@ test('KPI lanes, status pills and worker activity carry distinct semantic colour
   // No Badge in the panel is the stark-white accent: header bot pill, status, pending, workers.
   assert.equal(view.findAll({ type: 'Badge' }).filter((b) => b.props.tone === 'accent').length, 0)
   assert.equal(view.find({ type: 'Badge', text: BOT })?.props.tone, 'neutral')
-  assert.equal(view.find({ testId: 'status-19' })?.props.tone, 'success')
   assert.equal(view.find({ testId: 'status-17' })?.props.tone, 'warning')
+  // In progress (#19) is a calm hairline pill with ◐ in foreground colour, not green and not a
+  // Badge, so it contrasts with the green tinted "1 working" Spinner pill beside it.
+  const inProgress = view.find({ testId: 'status-19' })!
+  assert.equal(inProgress.type, 'Box')
+  assert.equal(inProgress.props.border, true)
+  assert.equal(inProgress.props.background, 'none')
+  assert.equal(inProgress.text.replace(/\s+/g, ''), '◐Inprogress')
+  // (The green ◐ of the lit In progress KPI lane is the only green ◐ on the board.)
+  const neutralText = (text: string) =>
+    view!.findAll({ type: 'Text', text }).filter((t) => t.props.tone === 'neutral' && t.props.muted !== true)
+  assert.ok(neutralText('◐').length >= 1)
+  assert.ok(neutralText('In progress').length >= 1)
+  assert.equal(view.findAll({ type: 'Text', text: 'In progress' }).filter((t) => t.props.tone === 'success').length, 0)
+  assert.equal(view.findAll({ type: 'Text', text: '◐' }).filter((t) => t.props.tone === 'success').length, 1)
+  assert.equal(view.findAll({ type: 'Badge', text: 'In progress' }).length, 0)
+  assert.equal(view.findAll({ type: 'Badge', text: 'Waiting' }).length, 0)
 
   // A running worker is a green-tinted live pill with a Spinner; a failure is solid red.
   const working = view.findAll({ type: 'Box', text: '1 working' })

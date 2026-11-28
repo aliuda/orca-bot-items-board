@@ -103,9 +103,23 @@ test('no status or worker pill is a solid accent (stark white in the dark theme)
   ]
   for (const spec of specs) assert.notEqual(spec.tone, 'accent')
   assert.deepEqual(statusChip('needs_you'), { kind: 'badge', tone: 'warning', text: 'Needs you' })
-  assert.deepEqual(statusChip('in_progress'), { kind: 'badge', tone: 'success', text: 'In progress' })
-  assert.deepEqual(statusChip('waiting'), { kind: 'badge', tone: 'neutral', text: 'Waiting' })
-  assert.equal(statusChip('planned').tone, 'muted')
+  // In progress is a calm neutral hairline pill with ◐, never green beside the green "N working".
+  assert.deepEqual(statusChip('in_progress'), { kind: 'pill', tone: 'neutral', glyph: '◐', text: 'In progress' })
+  assert.notEqual(statusChip('in_progress').tone, workerChip('working', 1).tone)
+  // Waiting and planned recede (muted) with their own glyphs; no status is a filled grey Badge,
+  // so none reads like the chat Badge ("Home").
+  assert.deepEqual(statusChip('waiting'), { kind: 'pill', tone: 'muted', glyph: '◷', text: 'Waiting' })
+  assert.deepEqual(statusChip('planned'), { kind: 'pill', tone: 'muted', glyph: '○', text: 'Planned' })
+  for (const s of statuses) {
+    const spec = statusChip(s)
+    if (spec.kind === 'badge') assert.equal(s, 'needs_you')
+    else assert.notEqual(spec.live, true)
+  }
+  // Amber is reserved for needs you: no item status or live worker pill uses warning.
+  for (const s of statuses.filter((x) => x !== 'needs_you')) assert.notEqual(statusChip(s).tone, 'warning')
+  assert.notEqual(workerChip('working', 1).tone, 'warning')
+  const glyphs = statuses.map(statusChip).flatMap((c) => (c.kind === 'pill' ? [c.glyph] : []))
+  assert.equal(new Set(glyphs).size, glyphs.length)
   assert.deepEqual(statusChip('done'), { kind: 'pill', tone: 'success', glyph: '✓', text: 'Done' })
   assert.equal(statusChip('canceled').tone, 'muted')
 })

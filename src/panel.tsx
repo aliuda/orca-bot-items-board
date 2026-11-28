@@ -310,7 +310,8 @@ function toned(tone: Tone | 'muted'): { tone?: Tone; muted?: boolean } {
 /**
  * One status or worker pill (see ChipSpec in items.ts). Badges are Orca's own; pills are a
  * hairline Box with a glyph, or for running workers a green-tinted Box with a Spinner. The label
- * is its own Text so it reads (and is found) as exactly "In progress" or "1 working".
+ * is its own Text so it reads (and is found) as exactly "In progress" or "1 working". Non-live
+ * pills are hairline with no tint; only a live pill is tone-bordered and tinted.
  */
 function chip(spec: ChipSpec, key: string) {
   if (spec.kind === 'badge') {
