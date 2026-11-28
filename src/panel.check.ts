@@ -3,6 +3,8 @@
 import { defineCheck } from 'orca/testing'
 import {
   BOT,
+  liveBoardDetail,
+  liveBoardSnapshot,
   longDecisionDetail,
   longDecisionSnapshot,
   richDetail,
@@ -43,7 +45,21 @@ const longDecisionScenario = {
   }
 }
 
+const liveBoardScenario = {
+  persisted: { plugin: { expanded: 18 } },
+  requests: {
+    'board.snapshot': () => liveBoardSnapshot(),
+    'board.detail': ({ number }: { number: number }) => liveBoardDetail(number)
+  }
+}
+
 export default defineCheck({
+  // The v0.1.4 colour system on the live board the owner screenshotted: coloured KPI lanes (lit
+  // when they hold work, receding at 0), amber needs-you and green in-progress pills, green live
+  // worker pills with a Spinner, a solid red failed worker, a green hairline on cards with a
+  // running worker and a quiet one on idle #13, and the expanded WORKERS list (#18).
+  live_board_colors: { theme: 'dark', ...liveBoardScenario },
+  live_board_colors_light: { theme: 'light', ...liveBoardScenario },
   open_with_needs_you: {
     requests: { 'board.snapshot': () => sampleSnapshot() }
   },

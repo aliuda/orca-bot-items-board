@@ -367,3 +367,61 @@ export function longDecisionDetail(): ItemDetail {
     )
   )
 }
+
+/**
+ * The live board from the v0.1.4 screenshot: three items in progress (#19 and #18 each with a
+ * running worker and fresh activity, #13 idle with activity two days old), one needing you with a
+ * failed worker, one waiting, one planned and one done. Counts match the items.
+ */
+function liveBoardRaws(): Record<string, unknown>[] {
+  return [
+    rawItem({
+      number: 19,
+      status: 'in_progress',
+      title: 'Review QA bug fixes on the site',
+      lastActivityAt: T0 - 10 * 60_000,
+      links: [dispatchLink('ctx_l1', 'working', 'Review the QA fix branch')]
+    }),
+    rawItem({
+      number: 18,
+      status: 'in_progress',
+      title: 'Fix QA bugs in the app',
+      lastActivityAt: T0 - 12 * 60_000,
+      links: [dispatchLink('ctx_l2', 'working', 'Fix import display name suffix'), dispatchLink('ctx_l3', 'completed', 'Reproduce the bugs')]
+    }),
+    rawItem({
+      number: 13,
+      status: 'in_progress',
+      title: 'Take over the app workspace and triage CI',
+      lastActivityAt: T0 - 2 * 86_400_000
+    }),
+    rawItem({
+      number: 17,
+      status: 'needs_you',
+      title: 'Ship the migration tonight?',
+      question: rawQuestion(),
+      lastActivityAt: T0 - 30 * 60_000,
+      links: [dispatchLink('ctx_l4', 'failed', 'Dry run on staging')]
+    }),
+    rawItem({ number: 16, status: 'waiting', title: 'Wait for CI on the docs PR', lastActivityAt: T0 - 3 * 3_600_000 }),
+    rawItem({ number: 15, status: 'planned', title: 'Quarterly dependency upgrade', lastActivityAt: T0 - 86_400_000 }),
+    rawItem({ number: 12, status: 'done', title: 'Fix login redirect loop', closeNote: 'Merged and deployed.' })
+  ]
+}
+
+export function liveBoardSnapshot(): Snapshot {
+  const raws = liveBoardRaws()
+  const items = raws.map((r) => parseItem(r) as ItemSummary)
+  const counts = emptyCounts()
+  for (const item of items) counts[item.status] += 1
+  counts.open = counts.needs_you + counts.in_progress + counts.waiting + counts.planned
+  counts.closed = counts.done + counts.canceled
+  return { ...sampleSnapshot(), items, counts }
+}
+
+/** Detail for an item of the live board, with its workers and the shared sample timeline. */
+export function liveBoardDetail(number: number): ItemDetail {
+  const raw = liveBoardRaws().find((r) => r.number === number)
+  if (!raw) throw new Error(`no live board item ${number}`)
+  return parseDetail(rawShow(raw))
+}

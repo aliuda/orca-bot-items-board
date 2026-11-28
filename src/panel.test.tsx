@@ -10,6 +10,7 @@ import {
   LONG_QUESTION_1,
   LONG_QUESTION_2,
   longDecisionDetail,
+  liveBoardSnapshot,
   longDecisionSnapshot,
   MR_URL,
   OTHER_BOT,
@@ -488,5 +489,59 @@ test('only the newest notice from the last two minutes shows', async () => {
   assert.ok(view.find({ text: '#6 updated by the bot (Mark done).' }))
   assert.equal(view.find({ text: '#7 updated by the bot (Reopen).' }), null)
   assert.equal(view.find({ text: 'An old notice.' }), null)
+  clean(view)
+})
+
+test('KPI lanes, status pills and worker activity carry distinct semantic colours', async () => {
+  const w = fakeWorker(liveBoardSnapshot())
+  view = await mount(panel, { host: w.host, theme: 'dark' })
+  const lane = (key: string) => view!.find({ testId: `kpi-${key}` })!
+  // Lanes with work light up in their own colour; an empty lane would recede.
+  assert.equal(lane('needs_you').props.border, 'warning')
+  assert.equal(lane('needs_you').props.background, 'warning')
+  assert.equal(lane('in_progress').props.border, 'success')
+  assert.equal(lane('in_progress').props.background, 'success')
+  assert.equal(lane('in_progress').text.replace(/\s+/g, ''), '◐Inprogress3')
+  assert.equal(lane('waiting').props.border, 'accent')
+  assert.equal(lane('planned').props.background, 'muted')
+
+  // No Badge in the panel is the stark-white accent: header bot pill, status, pending, workers.
+  assert.equal(view.findAll({ type: 'Badge' }).filter((b) => b.props.tone === 'accent').length, 0)
+  assert.equal(view.find({ type: 'Badge', text: BOT })?.props.tone, 'neutral')
+  assert.equal(view.find({ testId: 'status-19' })?.props.tone, 'success')
+  assert.equal(view.find({ testId: 'status-17' })?.props.tone, 'warning')
+
+  // A running worker is a green-tinted live pill with a Spinner; a failure is solid red.
+  const working = view.findAll({ type: 'Box', text: '1 working' })
+  assert.equal(working.length, 2)
+  assert.equal(working[0]!.props.border, 'success')
+  assert.equal(working[0]!.props.background, 'success')
+  assert.ok(view.find({ type: 'Spinner', label: '1 working' }))
+  assert.equal(view.find({ type: 'Badge', text: '1 failed' })?.props.tone, 'danger')
+  assert.equal(view.find({ type: 'Box', text: /1 completed$/ })?.props.border, true)
+
+  // Cards: amber for needs you, green while a worker runs, quiet for idle in-progress #13.
+  // Finders return innermost matches, so count card hairlines in the drawn tree: one amber
+  // (#17), two green (#19, #18 run workers) and three quiet (#13 idle, #16, #15).
+  const tree = JSON.stringify(view.tree())
+  const cardsWith = (border: string) => tree.split(`"border":${border},"background":"card","radius":"lg"`).length - 1
+  assert.equal(cardsWith('"warning"'), 1)
+  assert.equal(cardsWith('"success"'), 2)
+  assert.equal(cardsWith('true'), 3)
+  assert.ok(view.summary().some((line) => line.startsWith('Box warning "#17 ')))
+  // Fresh activity reads live; stale activity is muted.
+  const activity = view.findAll({ type: 'Text', text: /Active/ })
+  assert.ok(activity.some((t) => t.props.tone === 'success' && /^● Active/.test(t.text)))
+  assert.ok(activity.some((t) => t.props.muted === true))
+  clean(view)
+})
+
+test('an empty lane recedes to a muted count', async () => {
+  const snap = liveBoardSnapshot()
+  const w = fakeWorker({ ...snap, counts: { ...snap.counts, waiting: 0 } })
+  view = await mount(panel, { host: w.host })
+  const waiting = view.find({ testId: 'kpi-waiting' })!
+  assert.equal(waiting.props.border, true)
+  assert.equal(waiting.props.background, 'none')
   clean(view)
 })

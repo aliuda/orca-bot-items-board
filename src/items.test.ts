@@ -1,6 +1,20 @@
 import { assert, test } from 'orca/testing'
-import { sampleItems } from './fixtures'
-import { filterCount, filterItems, matchesSearch, setupCommand, shellQuote, statusBarView } from './items'
+import { liveBoardSnapshot, sampleItems, T0 } from './fixtures'
+import {
+  activityFreshness,
+  cardBorder,
+  filterCount,
+  filterItems,
+  KPI_LANES,
+  laneStyle,
+  matchesSearch,
+  setupCommand,
+  shellQuote,
+  statusBarView,
+  statusChip,
+  workerChip,
+  workerTone
+} from './items'
 import { emptyCounts } from './types'
 
 const numbers = (items: { number: number }[]) => items.map((i) => i.number)
@@ -40,7 +54,7 @@ test('status bar tone follows what needs attention', () => {
 
   const active = statusBarView({ bot: 'Atlas', counts: { ...counts, needs_you: 0, open: 1 }, error: null, pending: 1 })
   assert.equal(active.text, 'Items: 1 active')
-  assert.equal(active.tone, 'accent')
+  assert.equal(active.tone, 'success')
   assert.equal(active.icon, 'layers')
   assert.match(active.tooltip, /1 action\(s\) waiting/)
 
@@ -79,4 +93,74 @@ test('setup command quotes the bot and filters on the payload source', () => {
   )
   assert.ok(cmd.includes('--runs-in chat'))
   assert.ok(!/https?:\/\//.test(cmd))
+})
+
+test('no status or worker pill is a solid accent (stark white in the dark theme)', () => {
+  const statuses = ['needs_you', 'in_progress', 'waiting', 'planned', 'done', 'canceled'] as const
+  const specs = [
+    ...statuses.map(statusChip),
+    ...['working', 'running', 'completed', 'failed', 'blocked', 'idle'].map((s) => workerChip(s, 1))
+  ]
+  for (const spec of specs) assert.notEqual(spec.tone, 'accent')
+  assert.deepEqual(statusChip('needs_you'), { kind: 'badge', tone: 'warning', text: 'Needs you' })
+  assert.deepEqual(statusChip('in_progress'), { kind: 'badge', tone: 'success', text: 'In progress' })
+  assert.deepEqual(statusChip('waiting'), { kind: 'badge', tone: 'neutral', text: 'Waiting' })
+  assert.equal(statusChip('planned').tone, 'muted')
+  assert.deepEqual(statusChip('done'), { kind: 'pill', tone: 'success', glyph: '✓', text: 'Done' })
+  assert.equal(statusChip('canceled').tone, 'muted')
+})
+
+test('worker activity reads unlike item status: live, finished, failed, idle', () => {
+  const live = workerChip('working', 1)
+  assert.equal(live.kind, 'pill')
+  assert.equal(live.kind === 'pill' && live.live, true)
+  assert.equal(live.text, '1 working')
+  assert.equal(workerChip('running').tone, 'success')
+  assert.deepEqual(workerChip('failed', 2), { kind: 'badge', tone: 'danger', text: '2 failed' })
+  assert.deepEqual(workerChip('completed'), { kind: 'pill', tone: 'success', glyph: '✓', text: 'completed' })
+  assert.equal(workerChip('blocked').tone, 'warning')
+  assert.equal(workerChip('idle').tone, 'muted')
+  assert.equal(workerTone('working'), 'success')
+  assert.equal(workerTone('error'), 'danger')
+})
+
+test('KPI lanes light up in their own colour only when they hold work', () => {
+  const tones = KPI_LANES.map((l) => l.tone)
+  assert.deepEqual(KPI_LANES.map((l) => l.key), ['needs_you', 'in_progress', 'waiting', 'planned'])
+  assert.equal(new Set(KPI_LANES.map((l) => l.glyph)).size, 4)
+  assert.deepEqual(tones, ['warning', 'success', 'accent', 'neutral'])
+  for (const lane of KPI_LANES) {
+    const zero = laneStyle(lane.tone, 0)
+    assert.equal(zero.active, false)
+    assert.equal(zero.countTone, 'muted')
+    assert.equal(zero.border, true)
+    assert.equal(zero.background, 'none')
+    const on = laneStyle(lane.tone, 3)
+    assert.equal(on.active, true)
+    assert.notEqual(on.countTone, 'muted')
+    assert.notEqual(on.background, 'none')
+  }
+  assert.deepEqual(laneStyle('warning', 1), {
+    active: true,
+    border: 'warning',
+    background: 'warning',
+    countTone: 'warning',
+    glyphTone: 'warning'
+  })
+  assert.equal(laneStyle('success', 3).countTone, 'success')
+  // An empty coloured lane keeps its small coloured glyph.
+  assert.equal(laneStyle('success', 0).glyphTone, 'success')
+})
+
+test('card hairline and activity freshness follow live work', () => {
+  const byNumber = new Map(liveBoardSnapshot().items.map((i) => [i.number, i]))
+  const item = (n: number) => byNumber.get(n)!
+  assert.equal(cardBorder(item(17)), 'warning')
+  assert.equal(cardBorder(item(19)), 'success')
+  assert.equal(cardBorder(item(13)), true)
+  assert.equal(cardBorder(item(16)), true)
+  assert.equal(cardBorder(item(12)), true)
+  assert.equal(activityFreshness(item(19), T0), 'live')
+  assert.equal(activityFreshness(item(17), T0), 'recent')
+  assert.equal(activityFreshness(item(13), T0), 'stale')
 })

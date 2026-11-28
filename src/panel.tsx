@@ -34,7 +34,20 @@ import {
   type OrcaNode,
   type PanelContext
 } from 'orca'
-import { FILTERS, STATUS_META, filterCount, filterItems, workerTone, type FilterKey, type Tone } from './items'
+import {
+  FILTERS,
+  KPI_LANES,
+  activityFreshness,
+  cardBorder,
+  filterCount,
+  filterItems,
+  laneStyle,
+  statusChip,
+  workerChip,
+  type ChipSpec,
+  type FilterKey,
+  type Tone
+} from './items'
 import { demoteHeadings, linkLabel, previewMarkdown, urlOfRef } from './markdown'
 import './protocol'
 import {
@@ -259,7 +272,7 @@ function header(snap: Snapshot) {
       <Row justify="between" align="center">
         <Row gap="xs" align="center" wrap>
           <Heading level={2}>Bot Items</Heading>
-          {snap.bot ? <Badge tone="accent">{snap.bot}</Badge> : null}
+          {snap.bot ? <Badge tone="neutral">{snap.bot}</Badge> : null}
         </Row>
         <Row gap="xs" align="center">
           {busyNow ? <Spinner label="Refreshing" labelHidden /> : null}
@@ -289,23 +302,80 @@ function header(snap: Snapshot) {
   )
 }
 
-function kpi(label: string, value: number, tone: Tone) {
+/** Text in a tone, or muted; Orca's Text takes `muted` rather than a 'muted' tone. */
+function toned(tone: Tone | 'muted'): { tone?: Tone; muted?: boolean } {
+  return tone === 'muted' ? { muted: true } : { tone }
+}
+
+/**
+ * One status or worker pill (see ChipSpec in items.ts). Badges are Orca's own; pills are a
+ * hairline Box with a glyph, or for running workers a green-tinted Box with a Spinner. The label
+ * is its own Text so it reads (and is found) as exactly "In progress" or "1 working".
+ */
+function chip(spec: ChipSpec, key: string) {
+  if (spec.kind === 'badge') {
+    return (
+      <Badge key={key} tone={spec.tone}>
+        {spec.text}
+      </Badge>
+    )
+  }
+  const tone = toned(spec.tone)
   return (
     <Box
-      key={`kpi-${label}`}
-      background="muted"
-      border={value > 0 && tone === 'warning' ? 'warning' : undefined}
+      key={key}
+      direction="row"
+      gap="xs"
+      align="center"
+      shrink={false}
+      radius="full"
+      paddingX="sm"
+      border={spec.live && spec.tone !== 'muted' ? spec.tone : true}
+      background={spec.live && spec.tone !== 'muted' ? spec.tone : 'none'}
+    >
+      {spec.live ? <Spinner label={spec.text} labelHidden /> : null}
+      {spec.glyph ? (
+        <Text size="xs" {...tone}>
+          {spec.glyph}
+        </Text>
+      ) : null}
+      <Text size="xs" weight="medium" {...tone}>
+        {spec.text}
+      </Text>
+    </Box>
+  )
+}
+
+/**
+ * A KPI lane tile: glyph + label on top, the count below. Lanes with work light up in their own
+ * colour; empty lanes recede (see laneStyle in items.ts).
+ */
+function kpi(lane: (typeof KPI_LANES)[number], value: number) {
+  const s = laneStyle(lane.tone, value)
+  return (
+    <Box
+      key={`kpi-${lane.key}`}
+      border={s.border}
+      background={s.background}
       radius="md"
       padding="xs"
+      paddingX="sm"
+      gap="none"
+      minWidth={0}
     >
-      <Stack gap="none">
-        <Text weight="semibold" tone={value > 0 ? tone : 'neutral'}>
-          {String(value)}
+      <Row gap="xs" align="center">
+        <Text size="xs" {...toned(s.glyphTone)}>
+          {lane.glyph}
         </Text>
-        <Text size="xs" muted>
-          {label}
-        </Text>
-      </Stack>
+        <Box grow shrink minWidth={0}>
+          <Text size="xs" truncate weight={s.active ? 'medium' : 'regular'} muted={!s.active}>
+            {lane.label}
+          </Text>
+        </Box>
+      </Row>
+      <Text size="md" weight="semibold" {...toned(s.countTone)}>
+        {String(value)}
+      </Text>
     </Box>
   )
 }
@@ -319,10 +389,7 @@ function summary(snap: Snapshot) {
         <Text size="xs" muted>{`${c.done} done · ${c.canceled} canceled`}</Text>
       </Row>
       <Grid columns={4} gap="xs">
-        {kpi('Needs you', c.needs_you, 'warning')}
-        {kpi('In progress', c.in_progress, 'accent')}
-        {kpi('Waiting', c.waiting, 'neutral')}
-        {kpi('Planned', c.planned, 'neutral')}
+        {KPI_LANES.map((lane) => kpi(lane, c[lane.key]))}
       </Grid>
     </Stack>
   )
@@ -407,9 +474,7 @@ function setupSection(snap: Snapshot) {
 function workerBadges(item: ItemSummary) {
   const byState = new Map<string, number>()
   for (const w of item.workers) byState.set(w.state, (byState.get(w.state) ?? 0) + 1)
-  return [...byState.entries()].map(([state, n]) => (
-    <Badge key={`w-${state}`} tone={workerTone(state)}>{`${n} ${state}`}</Badge>
-  ))
+  return [...byState.entries()].map(([state, n]) => chip(workerChip(state, n), `w-${state}`))
 }
 
 /** A label that already says it is the recommendation ("采纳推荐：…", "Recommended: …") needs no caption. */
@@ -842,9 +907,7 @@ function executionZone(item: ItemSummary, data: ItemDetail | null) {
       {item.workers.length > 0 ? zoneLabel(`WORKERS · ${item.workers.length}`) : null}
       {item.workers.map((w) => (
         <Box key={`wk-${w.ref}`} direction="row" gap="xs" align="start">
-          <Box shrink={false}>
-            <Badge tone={workerTone(w.state)}>{w.state}</Badge>
-          </Box>
+          <Box shrink={false}>{chip(workerChip(w.state), `wks-${w.ref}`)}</Box>
           <Box grow shrink minWidth={0}>
             <Text size="sm">{w.title}</Text>
           </Box>
@@ -909,14 +972,15 @@ function detailView(item: ItemSummary, snap: Snapshot, isPending: boolean) {
 }
 
 function itemCard(item: ItemSummary, snap: Snapshot) {
-  const meta = STATUS_META[item.status]
   const isOpen = read(expanded) === item.number
   const pending = snap.pending.find((p) => p.itemNumber === item.number)
   const firstQuestion = item.question?.decisions[0]?.question ?? item.question?.gist ?? null
+  // Freshness is measured against the last refresh, so it is stable between polls.
+  const fresh = activityFreshness(item, snap.fetchedAt ?? Date.now())
   return (
     <Box
       key={`item-${item.number}`}
-      border={item.status === 'needs_you' ? 'warning' : true}
+      border={cardBorder(item)}
       background="card"
       radius="lg"
       padding="sm"
@@ -936,13 +1000,13 @@ function itemCard(item: ItemSummary, snap: Snapshot) {
         />
       </Row>
       <Row gap="xs" wrap align="center">
-        <Badge tone={meta.tone}>{meta.label}</Badge>
-        {pending ? <Badge tone="accent">Pending bot update…</Badge> : null}
+        {chip(statusChip(item.status), `status-${item.number}`)}
+        {pending ? chip({ kind: 'pill', tone: 'warning', glyph: '◷', text: 'Pending bot update…' }, 'pending') : null}
         {item.chatTitle ? <Badge tone="neutral">{item.chatTitle}</Badge> : null}
         {workerBadges(item)}
         {item.lastActivityAt !== null ? (
-          <Text size="xs" muted>
-            {'Active '}
+          <Text size="xs" {...(fresh === 'live' ? { tone: 'success' as const } : { muted: fresh === 'stale' })}>
+            {fresh === 'live' ? '● Active ' : 'Active '}
             <RelativeTime at={item.lastActivityAt} format="short" />
           </Text>
         ) : null}

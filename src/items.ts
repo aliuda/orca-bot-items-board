@@ -13,32 +13,186 @@ export const FILTERS: readonly { key: FilterKey; label: string }[] = [
 
 export type Tone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 
-export const STATUS_META: Record<ItemStatus, { label: string; tone: Tone; rank: number }> = {
-  needs_you: { label: 'Needs you', tone: 'warning', rank: 0 },
-  in_progress: { label: 'In progress', tone: 'accent', rank: 1 },
-  waiting: { label: 'Waiting', tone: 'neutral', rank: 2 },
-  planned: { label: 'Planned', tone: 'neutral', rank: 3 },
-  done: { label: 'Done', tone: 'success', rank: 4 },
-  canceled: { label: 'Canceled', tone: 'neutral', rank: 5 }
+/*
+ * Colour vocabulary, grounded in how Orca draws its five tones (renderer of Orca 1.4.248+):
+ *   Badge: neutral = filled grey (secondary); accent = SOLID primary, a near-white block
+ *     (#e5e5e5) in the dark theme and near-black (#171717) in light; success = outline pill with a
+ *     green dot; warning = outline pill with an amber dot; danger = SOLID red (#ff6568 / #e40014).
+ *   Text, Box border, Box background: success green (#86efac dark, #147638 light; border at 25%,
+ *     tint at 10%), warning amber (#eab308 dark, #ca8a04 light; full border, 14% tint), danger red
+ *     (12% tint), accent = primary (12% tint), neutral = theme hairline / muted surface.
+ * There is no blue or info tone. So: amber = needs you, green = live work (in progress, running
+ * workers), red = failure; closed or idle states are quiet hairline pills; and `accent` is never
+ * used for a pill, because it renders as a stark white block in the dark theme.
+ */
+
+/** How a small status pill is drawn: Orca's own Badge, or a hairline pill with a glyph. */
+export type ChipSpec =
+  | { kind: 'badge'; tone: Tone; text: string }
+  | {
+      kind: 'pill'
+      text: string
+      glyph: string
+      /** Glyph and text colour; 'muted' recedes. */
+      tone: Tone | 'muted'
+      /** A tinted, tone-bordered pill with a Spinner: something runs right now. */
+      live?: boolean
+    }
+
+export interface StatusMeta {
+  label: string
+  /** The colour the status stands for (lane, card hairline). */
+  tone: Tone
+  glyph: string
+  rank: number
 }
 
-export function workerTone(state: string): Tone {
+export const STATUS_META: Record<ItemStatus, StatusMeta> = {
+  needs_you: { label: 'Needs you', tone: 'warning', glyph: '●', rank: 0 },
+  in_progress: { label: 'In progress', tone: 'success', glyph: '◐', rank: 1 },
+  waiting: { label: 'Waiting', tone: 'neutral', glyph: '◷', rank: 2 },
+  planned: { label: 'Planned', tone: 'neutral', glyph: '○', rank: 3 },
+  done: { label: 'Done', tone: 'success', glyph: '✓', rank: 4 },
+  canceled: { label: 'Canceled', tone: 'neutral', glyph: '✕', rank: 5 }
+}
+
+/**
+ * The item status pill. Open work uses Orca's dotted outline Badges (amber needs you, green in
+ * progress) or a filled grey Badge (waiting); planned and closed items are quiet hairline pills
+ * (done with a green check, canceled muted) so they never compete with open work.
+ */
+export function statusChip(status: ItemStatus): ChipSpec {
+  const meta = STATUS_META[status]
+  switch (status) {
+    case 'needs_you':
+    case 'in_progress':
+      return { kind: 'badge', tone: meta.tone, text: meta.label }
+    case 'waiting':
+      return { kind: 'badge', tone: 'neutral', text: meta.label }
+    case 'done':
+      return { kind: 'pill', tone: 'success', glyph: meta.glyph, text: meta.label }
+    default:
+      return { kind: 'pill', tone: 'muted', glyph: meta.glyph, text: meta.label }
+  }
+}
+
+export type WorkerPhase = 'working' | 'completed' | 'failed' | 'blocked' | 'idle'
+
+export function workerPhase(state: string): WorkerPhase {
   switch (state) {
     case 'working':
     case 'running':
-      return 'accent'
+      return 'working'
     case 'completed':
     case 'done':
-      return 'success'
+      return 'completed'
     case 'failed':
     case 'error':
-      return 'danger'
+      return 'failed'
     case 'blocked':
     case 'waiting':
+      return 'blocked'
+    default:
+      return 'idle'
+  }
+}
+
+export function workerTone(state: string): Tone {
+  switch (workerPhase(state)) {
+    case 'working':
+    case 'completed':
+      return 'success'
+    case 'failed':
+      return 'danger'
+    case 'blocked':
       return 'warning'
     default:
       return 'neutral'
   }
+}
+
+/**
+ * Worker activity, drawn unlike item status so the two never read as one: running workers get a
+ * green-tinted live pill with a Spinner, failures a solid red Badge, finished ones a quiet green
+ * check, blocked an amber clock and idle a muted ring. `text` is "N state", or the state alone.
+ */
+export function workerChip(state: string, count?: number): ChipSpec {
+  const text = count === undefined ? state : `${count} ${state}`
+  switch (workerPhase(state)) {
+    case 'working':
+      return { kind: 'pill', tone: 'success', glyph: '', text, live: true }
+    case 'failed':
+      return { kind: 'badge', tone: 'danger', text }
+    case 'completed':
+      return { kind: 'pill', tone: 'success', glyph: '✓', text }
+    case 'blocked':
+      return { kind: 'pill', tone: 'warning', glyph: '◷', text }
+    default:
+      return { kind: 'pill', tone: 'muted', glyph: '○', text }
+  }
+}
+
+export type LaneKey = 'needs_you' | 'in_progress' | 'waiting' | 'planned'
+
+export const KPI_LANES: readonly { key: LaneKey; label: string; glyph: string; tone: Tone }[] = [
+  { key: 'needs_you', label: 'Needs you', glyph: '●', tone: 'warning' },
+  { key: 'in_progress', label: 'In progress', glyph: '◐', tone: 'success' },
+  { key: 'waiting', label: 'Waiting', glyph: '◷', tone: 'accent' },
+  { key: 'planned', label: 'Planned', glyph: '○', tone: 'neutral' }
+]
+
+export interface LaneStyle {
+  active: boolean
+  border: true | Tone
+  background: 'none' | 'muted' | Tone
+  /** Count colour; 'muted' for an empty lane. */
+  countTone: Tone | 'muted'
+  glyphTone: Tone | 'muted'
+}
+
+/**
+ * A KPI lane tile. A lane with work lights up in its own colour (amber needs you and green in
+ * progress: tone hairline, 10–14% tint and a coloured count; waiting: a brighter hairline over a
+ * lifted surface; planned: a muted surface), while an empty lane recedes to a plain hairline and a
+ * muted count, keeping only its small glyph so the four lanes stay recognisable at a glance.
+ */
+export function laneStyle(tone: Tone, count: number): LaneStyle {
+  const glyphTone: Tone | 'muted' = tone === 'neutral' || tone === 'accent' ? 'muted' : tone
+  if (count <= 0) return { active: false, border: true, background: 'none', countTone: 'muted', glyphTone }
+  switch (tone) {
+    case 'warning':
+    case 'success':
+    case 'danger':
+      return { active: true, border: tone, background: tone, countTone: tone, glyphTone: tone }
+    case 'accent':
+      return { active: true, border: 'accent', background: 'accent', countTone: 'neutral', glyphTone: 'neutral' }
+    default:
+      return { active: true, border: true, background: 'muted', countTone: 'neutral', glyphTone: 'neutral' }
+  }
+}
+
+/** Items touched within this window of the last refresh count as recently active. */
+export const FRESH_MS = 60 * 60_000
+
+export type Freshness = 'live' | 'recent' | 'stale'
+
+/** 'live' while a worker runs, 'recent' within FRESH_MS of `now`, otherwise 'stale'. */
+export function activityFreshness(item: ItemSummary, now: number): Freshness {
+  if (liveWorkers(item) > 0) return 'live'
+  if (item.lastActivityAt !== null && now - item.lastActivityAt <= FRESH_MS) return 'recent'
+  return 'stale'
+}
+
+/** How many of the item's workers run right now. */
+export function liveWorkers(item: ItemSummary): number {
+  return item.workers.reduce((n, w) => (workerPhase(w.state) === 'working' ? n + 1 : n), 0)
+}
+
+/** Card hairline: amber when it needs you, green while a worker runs on open work, else the theme's. */
+export function cardBorder(item: ItemSummary): true | Tone {
+  if (item.status === 'needs_you') return 'warning'
+  if (isOpenStatus(item.status) && liveWorkers(item) > 0) return 'success'
+  return true
 }
 
 function matchesFilter(item: ItemSummary, filter: FilterKey): boolean {
@@ -124,7 +278,7 @@ export function statusBarView(input: {
   if (parts.length === 0 && counts.open > 0) parts.push(`${counts.open} open`)
   const text = parts.length > 0 ? `Items: ${parts.join(' · ')}` : 'Items: all clear'
   const tone: Tone =
-    counts.needs_you > 0 ? 'warning' : counts.in_progress > 0 ? 'accent' : counts.open > 0 ? 'neutral' : 'success'
+    counts.needs_you > 0 ? 'warning' : counts.in_progress > 0 ? 'success' : counts.open > 0 ? 'neutral' : 'success'
   const lines = [
     `${bot}: ${counts.open} open (${counts.needs_you} needs you, ${counts.in_progress} in progress, ${counts.waiting} waiting, ${counts.planned} planned)`,
     `${counts.done} done · ${counts.canceled} canceled`
