@@ -1,7 +1,15 @@
 // `orca plugin check` renders the panel once per scenario. Requests are stubbed with made-up
 // fixtures so check never shows (or depends on) the real bots on this computer.
 import { defineCheck } from 'orca/testing'
-import { BOT, richDetail, sampleDetail, sampleSnapshot, T0 } from './fixtures'
+import {
+  BOT,
+  longDecisionDetail,
+  longDecisionSnapshot,
+  richDetail,
+  sampleDetail,
+  sampleSnapshot,
+  T0
+} from './fixtures'
 
 const unconfigured = sampleSnapshot({ actionWebhookConfigured: false, actionWebhookPreview: null })
 
@@ -34,6 +42,16 @@ export default defineCheck({
   // The expanded-card layout (zones, Markdown comment, link chips) in both color schemes.
   detail_and_actions: { theme: 'dark', ...detailScenario },
   detail_and_actions_light: { theme: 'light', ...detailScenario },
+  // Long CJK + English options with unbroken tokens (VIS_CLOUD_API_BASE) must wrap inside the
+  // decision box in a narrow right sidebar, never run past its border.
+  long_decision_options: {
+    theme: 'dark',
+    persisted: { plugin: { expanded: 14 } },
+    requests: {
+      'board.snapshot': () => longDecisionSnapshot(),
+      'board.detail': () => longDecisionDetail()
+    }
+  },
   setup_unconfigured: {
     persisted: { plugin: { expanded: 6 } },
     requests: {

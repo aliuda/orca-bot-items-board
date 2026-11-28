@@ -4,6 +4,13 @@ import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/t
 import {
   BOT,
   DECISION_QUESTION,
+  LONG_OPTION_1,
+  LONG_OPTION_3,
+  LONG_OPTION_4,
+  LONG_QUESTION_1,
+  LONG_QUESTION_2,
+  longDecisionDetail,
+  longDecisionSnapshot,
   MR_URL,
   OTHER_BOT,
   rawItems,
@@ -97,6 +104,11 @@ function clean(v: TestPanel) {
 const button = (text: string | RegExp) => ({ role: 'button', text })
 /** The expand control on an item card: an IconButton, so it matches by its accessible name. */
 const opener = (n: number) => ({ role: 'button', label: `Open #${n}` })
+/** A decision option's pick control: an IconButton named with the full option text. */
+const option = (label: string, recommended = false) => ({
+  role: 'button',
+  label: `Choose “${label}”${recommended ? ' (recommended)' : ''}`
+})
 const settings = { role: 'button', label: 'Action Webhook settings' }
 
 test('shows unclosed items by default with KPIs and a needs-you alert', async () => {
@@ -140,6 +152,25 @@ test('filters by tab and searches by #number or keyword', async () => {
   clean(view)
 })
 
+test('long decision options wrap as text instead of living in a Button label', async () => {
+  const w = fakeWorker(longDecisionSnapshot(), { detail: () => longDecisionDetail() })
+  view = await mount(panel, { host: w.host })
+  await view.press(opener(14))
+  assert.ok(view.find({ text: LONG_QUESTION_1 }))
+  assert.ok(view.find({ text: LONG_QUESTION_2 }))
+  for (const label of [LONG_OPTION_1, LONG_OPTION_3, LONG_OPTION_4]) {
+    // The whole option is a wrapping Text, never truncated, and no Button carries it as a label.
+    const text = view.find({ type: 'Text', text: label })
+    assert.ok(text, label)
+    assert.notEqual(text?.props.truncate, true)
+    assert.equal(view.find({ type: 'Button', text: new RegExp(label.slice(0, 12)) }), null)
+  }
+  await view.press(option(LONG_OPTION_3, true))
+  assert.equal(w.actions[0]?.decisionQuestion, LONG_QUESTION_2)
+  assert.equal(w.actions[0]?.selectedOption, LONG_OPTION_3)
+  clean(view)
+})
+
 test('expands an item and answers a decision with one press', async () => {
   const w = fakeWorker()
   view = await mount(panel, { host: w.host })
@@ -148,11 +179,13 @@ test('expands an item and answers a decision with one press', async () => {
   assert.ok(view.find({ type: 'Markdown' }))
   assert.ok(view.find({ text: 'Please double-check the rollback plan.' }))
   assert.ok(view.find({ text: 'Dry run on staging' }))
-  const recommended = view.find(button('Wait for the review (recommended)'))
+  const recommended = view.find(option('Wait for the review', true))
   assert.equal(recommended?.props.variant, 'solid')
+  assert.ok(view.find({ text: 'Wait for the review' }))
+  assert.ok(view.find({ type: 'Badge', text: 'Recommended' }))
   assert.ok(view.find({ text: 'Safer; ships Monday' }))
 
-  await view.press(button('Wait for the review (recommended)'))
+  await view.press(option('Wait for the review', true))
   assert.deepEqual(w.actions, [
     {
       bot: BOT,
@@ -164,7 +197,7 @@ test('expands an item and answers a decision with one press', async () => {
   ])
   assert.ok(view.find({ text: 'Pending bot update…' }))
   assert.ok(view.find({ text: 'Sent to the bot. Waiting for it to update the item…' }))
-  assert.equal(view.find(button('Ship tonight'))?.disabled, true)
+  assert.equal(view.find(option('Ship tonight'))?.disabled, true)
   assert.equal(view.find(button('Mark done'))?.disabled, true)
 
   // The worker reports the item moved: the badge goes and actions unlock.

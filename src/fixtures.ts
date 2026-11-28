@@ -289,3 +289,81 @@ export function richDetail(number = 6): ItemDetail {
     ]
   })
 }
+
+/** Long CJK + English options with unbroken code tokens, as real bots write them; the narrow
+ *  right sidebar must wrap every one inside the decision box. */
+export const LONG_QUESTION_1 = 'C016 评论与审阅的 PostgreSQL 写者边界选择哪种方案？'
+export const LONG_QUESTION_2 = '公开仓桌面端的云端 API 地址注入方式是否按推荐方案实施？'
+export const LONG_OPTION_1 = '采纳推荐：vis-api (Rust) 单一写者，经内部 IPC 供 vis-canvas 调用，所有写入都走同一个事务边界'
+export const LONG_OPTION_2 = '允许 vis-canvas (Node) 直连 PostgreSQL 写评论和收件箱'
+export const LONG_OPTION_3 = '采纳推荐：源码默认空，仅由白名单环境变量 VIS_CLOUD_API_BASE 注入'
+export const LONG_OPTION_4 =
+  'Let users type a custom endpoint like VIS_CLOUD_API_BASE_OVERRIDE_FOR_SELF_HOSTED_DEPLOYMENTS in client settings'
+
+export function rawLongQuestion(): unknown {
+  return {
+    eventId: 'e141',
+    text: `${LONG_QUESTION_1}\n\n${LONG_QUESTION_2}`,
+    gist: LONG_QUESTION_1,
+    decisions: [
+      {
+        question: LONG_QUESTION_1,
+        replies: [
+          { label: LONG_OPTION_1, detail: '单一写者让审计与迁移只有一处入口；IPC 延迟可忽略', recommended: true },
+          { label: LONG_OPTION_2, detail: null, recommended: false }
+        ]
+      },
+      {
+        question: LONG_QUESTION_2,
+        replies: [
+          { label: LONG_OPTION_3, detail: null, recommended: true },
+          { label: LONG_OPTION_4, detail: 'Flexible, but every build can then point anywhere', recommended: false }
+        ]
+      }
+    ]
+  }
+}
+
+/** Item #14: a needs-you item with two questions of long options, a long title and worker. */
+export function longDecisionSnapshot(): Snapshot {
+  const raw = rawItem({
+    number: 14,
+    status: 'needs_you',
+    title: '第一阶段 Wave 1+2 主人测试意见与第三批（Wave 3）推进方案 with a very-long-unbroken-ascii-token_ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    lastEventId: 'e141',
+    question: rawLongQuestion(),
+    lastActivityAt: T0 - 240_000,
+    links: [
+      dispatchLink(
+        'ctx_c1',
+        'completed',
+        'Review Wave-2 local integration branch afdd6df3 (B3 + B4 + F3) against VIS_CLOUD_API_BASE handling'
+      )
+    ]
+  })
+  const item = parseItem(raw) as ItemSummary
+  const base = sampleSnapshot()
+  return {
+    ...base,
+    items: [item, ...base.items],
+    counts: { ...base.counts, needs_you: base.counts.needs_you + 1, open: base.counts.open + 1 }
+  }
+}
+
+export function longDecisionDetail(): ItemDetail {
+  const raw = longDecisionSnapshot().items[0]
+  return parseDetail(
+    rawShow(
+      rawItem({
+        number: 14,
+        status: 'needs_you',
+        title: raw.title,
+        lastEventId: 'e141',
+        question: rawLongQuestion(),
+        description: '结合已完成的第一阶段第一/二批成品与 C012–C018 RFC，输出可上手的主人实测指南。',
+        doneMeans: '产出完整测试意见与第三批推进方案',
+        links: [dispatchLink('ctx_c1', 'completed', raw.workers[0]?.title ?? 'Review')]
+      })
+    )
+  )
+}

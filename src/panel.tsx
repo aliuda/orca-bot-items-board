@@ -41,6 +41,7 @@ import {
   isOpenStatus,
   type ActionKind,
   type ActionRequest,
+  type DecisionReply,
   type ItemDetail,
   type ItemEvent,
   type ItemSummary,
@@ -256,7 +257,7 @@ function header(snap: Snapshot) {
   return (
     <Stack gap="xs">
       <Row justify="between" align="center">
-        <Row gap="xs" align="center">
+        <Row gap="xs" align="center" wrap>
           <Heading level={2}>Bot Items</Heading>
           {snap.bot ? <Badge tone="accent">{snap.bot}</Badge> : null}
         </Row>
@@ -411,6 +412,58 @@ function workerBadges(item: ItemSummary) {
   ))
 }
 
+/**
+ * One reply option. A Button label never wraps, so a long option (CJK prose, or a token such as
+ * VIS_CLOUD_API_BASE) would run past the decision box in the narrow sidebar. The option text is a
+ * wrapping Text in a card that may shrink to any width; a fixed-size IconButton beside it picks it,
+ * named with the full option for screen readers and its tooltip.
+ */
+function optionCard(item: ItemSummary, question: string, r: DecisionReply, key: string, canAct: boolean) {
+  const name = `Choose “${r.label}”${r.recommended ? ' (recommended)' : ''}`
+  return (
+    <Box
+      key={key}
+      direction="row"
+      align="center"
+      gap="sm"
+      border={r.recommended ? 'accent' : true}
+      background="card"
+      radius="md"
+      padding="xs"
+      paddingX="sm"
+      maxWidth="100%"
+    >
+      <Box grow shrink minWidth={0} gap="none">
+        <Text size="sm" weight={r.recommended ? 'medium' : 'regular'}>
+          {r.label}
+        </Text>
+        {r.recommended || r.detail ? (
+          <Row gap="xs" align="center" wrap>
+            {r.recommended ? <Badge tone="accent">Recommended</Badge> : null}
+            {r.detail ? (
+              <Text size="xs" muted>
+                {r.detail}
+              </Text>
+            ) : null}
+          </Row>
+        ) : null}
+      </Box>
+      <Box shrink={false}>
+        <IconButton
+          icon={r.recommended ? 'star' : 'check'}
+          label={name}
+          tooltip={name}
+          variant={r.recommended ? 'solid' : 'outline'}
+          tone={r.recommended ? 'accent' : 'neutral'}
+          size="sm"
+          disabled={!canAct}
+          onPress={() => sendAction(item, 'answer_decision', { decisionQuestion: question, selectedOption: r.label })}
+        />
+      </Box>
+    </Box>
+  )
+}
+
 function decisionsBlock(item: ItemSummary, canAct: boolean) {
   const question = item.question
   if (item.status !== 'needs_you' || !question) return null
@@ -430,32 +483,9 @@ function decisionsBlock(item: ItemSummary, canAct: boolean) {
               <Text size="sm" weight="medium">
                 {decision.question}
               </Text>
-              {decision.replies.map((r, ri) => (
-                <Stack key={`r-${qi}-${ri}`} gap="none">
-                  <Button
-                    size="sm"
-                    variant={r.recommended ? 'solid' : 'outline'}
-                    tone={r.recommended ? 'accent' : 'neutral'}
-                    icon={r.recommended ? 'star' : 'next'}
-                    disabled={!canAct}
-                    onPress={() =>
-                      sendAction(item, 'answer_decision', {
-                        decisionQuestion: decision.question,
-                        selectedOption: r.label
-                      })
-                    }
-                  >
-                    {r.recommended ? `${r.label} (recommended)` : r.label}
-                  </Button>
-                  {r.detail ? (
-                    <Text size="xs" muted>
-                      {r.detail}
-                    </Text>
-                  ) : null}
-                </Stack>
-              ))}
-              <Row gap="xs" align="center">
-                <Box grow>
+              {decision.replies.map((r, ri) => optionCard(item, decision.question, r, `r-${qi}-${ri}`, canAct))}
+              <Row gap="xs" align="center" wrap>
+                <Box grow minWidth={160}>
                   <Input
                     label={`Your own reply to question ${qi + 1}`}
                     labelHidden
@@ -702,7 +732,7 @@ function refLabel(ref: string, item: ItemSummary): string {
 
 function linkChip(key: string, url: string, label: string) {
   return (
-    <Box key={key} border radius="full" paddingX="sm">
+    <Box key={key} border radius="full" paddingX="sm" maxWidth="100%">
       <Link href={url}>{label}</Link>
     </Box>
   )
@@ -796,12 +826,14 @@ function executionZone(item: ItemSummary, data: ItemDetail | null) {
     <Stack gap="xs">
       {item.workers.length > 0 ? zoneLabel(`WORKERS · ${item.workers.length}`) : null}
       {item.workers.map((w) => (
-        <Row key={`wk-${w.ref}`} gap="xs" align="start">
-          <Badge tone={workerTone(w.state)}>{w.state}</Badge>
-          <Text size="sm" truncate>
-            {w.title}
-          </Text>
-        </Row>
+        <Box key={`wk-${w.ref}`} direction="row" gap="xs" align="start">
+          <Box shrink={false}>
+            <Badge tone={workerTone(w.state)}>{w.state}</Badge>
+          </Box>
+          <Box grow shrink minWidth={0}>
+            <Text size="sm">{w.title}</Text>
+          </Box>
+        </Box>
       ))}
       {refs.length > 0 ? zoneLabel('LINKS') : null}
       {refs.length > 0 ? (
@@ -847,7 +879,7 @@ function detailView(item: ItemSummary, snap: Snapshot, isPending: boolean) {
       {actionBar(item, snap, isPending)}
       {state?.loading && !data ? <Skeleton lines={3} label="Loading details" /> : null}
       {state?.error ? (
-        <Row gap="xs" align="center">
+        <Row gap="xs" align="center" wrap>
           <Text tone="danger" size="sm">{`Details failed: ${state.error}`}</Text>
           <Button size="xs" variant="ghost" onPress={() => loadDetail(item.number)}>
             Retry
@@ -877,7 +909,9 @@ function itemCard(item: ItemSummary, snap: Snapshot) {
       gap="xs"
     >
       <Row justify="between" align="start" gap="xs">
-        <Text weight="semibold">{`#${item.number} ${item.title}`}</Text>
+        <Box grow shrink minWidth={0}>
+          <Text weight="semibold">{`#${item.number} ${item.title}`}</Text>
+        </Box>
         <IconButton
           icon={isOpen ? 'collapse' : 'expand'}
           label={isOpen ? `Hide #${item.number}` : `Open #${item.number}`}
@@ -1015,7 +1049,7 @@ export default function Panel() {
         <Callout tone="danger" title="Refresh failed" icon="error">
           <Stack gap="xs">
             <Text size="sm">{error}</Text>
-            <Row gap="xs">
+            <Row gap="xs" align="center" wrap>
               <Button size="sm" icon="refresh" disabled={read(refreshing)} onPress={refresh}>
                 Retry
               </Button>
