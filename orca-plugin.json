@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-items-board",
   "name": "Bot Items Board",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Live right-sidebar workbench for Orca bots' Items: track open & needs-you items, inspect details, and act via secure per-bot webhook automation.",
   "author": {
     "name": "aliuda",
