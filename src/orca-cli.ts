@@ -1,6 +1,8 @@
 // Read-only access to Orca's bot items through the `orca` CLI. Everything runs through an
 // injectable CliRunner so tests never spawn a process; the default runner uses execFile (no
 // shell), a bounded timeout and a bounded output buffer.
+import { tmpdir } from 'node:os'
+import { posix, win32 } from 'node:path'
 import {
   emptyCounts,
   isItemStatus,
@@ -49,20 +51,71 @@ const EVENT_TEXT_MAX = 8_000
 const LONG_TEXT_MAX = 12_000
 const DETAIL_EVENTS_MAX = 25
 
-/**
- * Picks the CLI to run: the `orcaCliPath` setting, then `ORCA_CLI_COMMAND`, then the macOS app
- * bundle when it exists, then `orca` on PATH.
- */
+export interface CliPathContext {
+  platform?: string
+  execPath?: string
+}
+
+/** Setting, environment override, platform app bundles, Windows PATH, then bare `orca`. */
 export async function resolveCliPath(
   override: string,
   env: Record<string, string | undefined>,
-  isExecutable: (path: string) => Promise<boolean>
+  isExecutable: (path: string) => Promise<boolean>,
+  context: CliPathContext = {}
 ): Promise<string> {
   const trimmed = override.trim()
   if (trimmed) return trimmed
   const fromEnv = env.ORCA_CLI_COMMAND?.trim()
   if (fromEnv) return fromEnv
-  if (await isExecutable(MAC_APP_CLI_PATH)) return MAC_APP_CLI_PATH
+  const platform = context.platform ?? process.platform
+  const execPath = context.execPath ?? process.execPath
+  const candidates: string[] = []
+  if (platform === 'win32') {
+    if (execPath) {
+      candidates.push(win32.join(win32.dirname(execPath), 'resources', 'bin', 'orca.exe'))
+      // A worker may itself live below resources (for example resources/node/node.exe).
+      let dir = win32.dirname(execPath)
+      while (win32.dirname(dir) !== dir) {
+        if (win32.basename(dir).toLowerCase() === 'resources') {
+          candidates.push(win32.join(dir, 'bin', 'orca.exe'))
+          break
+        }
+        dir = win32.dirname(dir)
+      }
+    }
+    if (env.LOCALAPPDATA) {
+      candidates.push(win32.join(env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin', 'orca.exe'))
+    }
+    if (env.ProgramFiles) {
+      candidates.push(win32.join(env.ProgramFiles, 'orca', 'resources', 'bin', 'orca.exe'))
+    }
+  } else if (platform === 'darwin') {
+    const bundle = execPath.match(/^(.*\.app\/Contents)\/.+$/)
+    if (bundle) candidates.push(posix.join(bundle[1]!, 'Resources', 'bin', 'orca'))
+    candidates.push(MAC_APP_CLI_PATH)
+  } else if (platform === 'linux' && execPath) {
+    candidates.push(posix.join(posix.dirname(execPath), 'resources', 'bin', 'orca'))
+  }
+  for (const candidate of new Set(candidates)) {
+    if (await isExecutable(candidate)) return candidate
+  }
+  if (platform === 'win32') {
+    const pathCandidates = (env.PATH ?? env.Path ?? '').split(';').flatMap((entry) => {
+      const dir = entry.trim().replace(/^"(.*)"$/, '$1')
+      // Relative/empty PATH entries reintroduce the app's current-directory lookup.
+      return dir && win32.isAbsolute(dir) ? [win32.join(dir, 'orca.exe')] : []
+    })
+    const bundled = (path: string): boolean => /\\resources\\bin\\orca\.exe$/i.test(path)
+    for (const candidate of pathCandidates.filter(bundled)) {
+      if (await isExecutable(candidate)) return candidate
+    }
+    for (const candidate of pathCandidates.filter((path) => !bundled(path))) {
+      // Windows filenames ignore case: Orca.exe here is the Electron GUI, not the CLI.
+      if (execPath && win32.normalize(candidate).toLowerCase() === win32.normalize(execPath).toLowerCase()) continue
+      if (await isExecutable(win32.join(win32.dirname(candidate), 'resources', 'bin', 'orca.exe'))) continue
+      if (await isExecutable(candidate)) return candidate
+    }
+  }
   return 'orca'
 }
 
@@ -70,7 +123,15 @@ export interface ExecFileLike {
   (
     file: string,
     args: readonly string[],
-    options: { timeout: number; maxBuffer: number; encoding: 'utf8'; windowsHide: boolean; signal?: AbortSignal },
+    options: {
+      timeout: number
+      maxBuffer: number
+      encoding: 'utf8'
+      windowsHide: boolean
+      env: Record<string, string | undefined>
+      cwd: string
+      signal?: AbortSignal
+    },
     callback: (
       error: (Error & { code?: string | number | null; killed?: boolean }) | null,
       stdout: string,
@@ -89,11 +150,13 @@ export function createExecFileRunner(
   const maxBuffer = options.maxBuffer ?? DEFAULT_CLI_MAX_BUFFER
   return async (args, runOptions) => {
     const file = await cliPath()
+    const env = { ...process.env }
+    delete env.ELECTRON_RUN_AS_NODE
     return new Promise<CliResult>((resolve) => {
       execFile(
         file,
         args,
-        { timeout, maxBuffer, encoding: 'utf8', windowsHide: true, signal: runOptions?.signal },
+        { timeout, maxBuffer, encoding: 'utf8', windowsHide: true, env, cwd: tmpdir(), signal: runOptions?.signal },
         (error, stdout, stderr) => {
           if (!error) {
             resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), exitCode: 0 })

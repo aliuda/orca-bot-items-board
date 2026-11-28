@@ -22,7 +22,10 @@ async function isExecutable(path: string): Promise<boolean> {
 function defaultDeps(orca: OrcaWorkerApi): BoardDeps {
   const cliPath = async (): Promise<string> => {
     const override = await orca.settings.get('orcaCliPath')
-    return resolveCliPath(typeof override === 'string' ? override : '', process.env, isExecutable)
+    return resolveCliPath(typeof override === 'string' ? override : '', process.env, isExecutable, {
+      platform: process.platform,
+      execPath: process.execPath
+    })
   }
   return {
     runner: createExecFileRunner(execFile as unknown as ExecFileLike, cliPath),

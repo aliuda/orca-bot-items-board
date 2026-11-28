@@ -5,6 +5,7 @@
 declare const process: {
   readonly env: Record<string, string | undefined>
   readonly platform: string
+  readonly execPath: string
 }
 
 declare module 'node:child_process' {
@@ -19,6 +20,7 @@ declare module 'node:child_process' {
     encoding?: 'utf8'
     windowsHide?: boolean
     env?: Record<string, string | undefined>
+    cwd?: string
     signal?: AbortSignal
   }
   export interface ChildProcessHandle {
@@ -38,4 +40,20 @@ declare module 'node:fs/promises' {
 
 declare module 'node:fs' {
   export const constants: { readonly X_OK: number }
+}
+
+declare module 'node:os' {
+  export function tmpdir(): string
+}
+
+declare module 'node:path' {
+  interface PathApi {
+    join(...paths: string[]): string
+    dirname(path: string): string
+    basename(path: string): string
+    normalize(path: string): string
+    isAbsolute(path: string): boolean
+  }
+  export const win32: PathApi
+  export const posix: PathApi
 }

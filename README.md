@@ -63,8 +63,14 @@ orca plugin dev load ./orca-bot-items-board --json
 | ------------------ | ------- | ---------------------------------------------------------------------------------------- |
 | `defaultBot`       | `""`    | Bot shown first; empty means the first bot from `orca bot list`.                         |
 | `pollIntervalSec`  | `15`    | Background refresh interval, 5–300 s. After an action the item is re-checked at 2/5/10/20 s. |
-| `orcaCliPath`      | `""`    | CLI override; empty uses `ORCA_CLI_COMMAND`, then the CLI inside the Orca app, then `orca`. |
+| `orcaCliPath`      | `""`    | CLI override; empty uses `ORCA_CLI_COMMAND`, then macOS/Windows/Linux app bundle detection, then `orca`. |
 | `notifyOnNeedsYou` | `true`  | Desktop notification when a new Needs you question appears.                              |
+
+CLI detection checks the bundle relative to the worker's executable first. Windows also
+checks the standard per-user and per-machine installs, then explicit `orca.exe` paths on
+`PATH` (preferring `resources\bin` and skipping the app's GUI executable). macOS also checks
+`/Applications/Orca.app`. CLI subprocesses use the system temporary directory and do not
+inherit `ELECTRON_RUN_AS_NODE`.
 
 ## Webhook payload
 

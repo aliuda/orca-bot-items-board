@@ -1,4 +1,5 @@
 import { assert, test } from 'orca/testing'
+import { tmpdir } from 'node:os'
 import {
   boardRoute,
   BOT,
@@ -173,13 +174,136 @@ test('parses item detail with readable events', async () => {
   )
 })
 
-test('resolves the CLI path: setting, then env, then app bundle, then PATH', async () => {
+test('CLI overrides take priority on every platform without probing the filesystem', async () => {
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    const unexpectedProbe = async (): Promise<boolean> => { throw new Error('override must not probe') }
+    const context = { platform, execPath: '' }
+    assert.equal(await resolveCliPath(' /opt/orca ', { ORCA_CLI_COMMAND: '/env/orca' }, unexpectedProbe, context), '/opt/orca')
+    assert.equal(await resolveCliPath('  ', { ORCA_CLI_COMMAND: ' /env/orca ' }, unexpectedProbe, context), '/env/orca')
+  }
+})
+
+test('resolves Windows bundled CLI relative to the Electron executable before standard installs', async () => {
+  const expected = String.raw`C:\Users\MSI\AppData\Local\Programs\orca\resources\bin\orca.exe`
+  const probed: string[] = []
+  const actual = await resolveCliPath('', { LOCALAPPDATA: String.raw`D:\Other` }, async (path) => {
+    probed.push(path)
+    return path === expected
+  }, { platform: 'win32', execPath: String.raw`C:\Users\MSI\AppData\Local\Programs\orca\Orca.exe` })
+  assert.equal(actual, expected)
+  assert.deepEqual(probed, [expected])
+})
+
+test('resolves Windows CLI when the worker executable is nested inside resources', async () => {
+  const expected = String.raw`C:\Orca\resources\bin\orca.exe`
+  for (const execPath of [String.raw`C:\Orca\resources\node.exe`, String.raw`C:\Orca\resources\node\node.exe`]) {
+    assert.equal(await resolveCliPath('', {}, async (path) => path === expected, { platform: 'win32', execPath }), expected)
+  }
+})
+
+test('resolves Windows per-user install from standalone Node before per-machine install', async () => {
+  const expected = String.raw`C:\Users\MSI\AppData\Local\Programs\orca\resources\bin\orca.exe`
+  const machine = String.raw`C:\Program Files\orca\resources\bin\orca.exe`
+  assert.equal(await resolveCliPath('', {
+    LOCALAPPDATA: String.raw`C:\Users\MSI\AppData\Local`,
+    ProgramFiles: String.raw`C:\Program Files`
+  }, async (path) => path === expected || path === machine, {
+    platform: 'win32', execPath: String.raw`C:\Program Files\nodejs\node.exe`
+  }), expected)
+})
+
+test('resolves Windows per-machine install when relative and per-user paths are missing', async () => {
+  const expected = String.raw`C:\Program Files\orca\resources\bin\orca.exe`
+  assert.equal(await resolveCliPath('', {
+    LOCALAPPDATA: String.raw`C:\Users\MSI\AppData\Local`,
+    ProgramFiles: String.raw`C:\Program Files`
+  }, async (path) => path === expected, {
+    platform: 'win32', execPath: String.raw`C:\Program Files\nodejs\node.exe`
+  }), expected)
+})
+
+test('Windows PATH prefers a bundled CLI over an earlier GUI or standalone executable', async () => {
+  const expected = String.raw`D:\Apps\Orca\resources\bin\orca.exe`
+  assert.equal(await resolveCliPath('', {
+    PATH: String.raw`C:\Orca;C:\tools;"D:\Apps\Orca\resources\bin"`
+  }, async () => true, { platform: 'win32', execPath: '' }), expected)
+})
+
+test('Windows Path fallback skips the GUI executable, empty entries and relative entries', async () => {
+  const expected = String.raw`D:\tools\orca.exe`
+  const probed: string[] = []
+  assert.equal(await resolveCliPath('', { Path: String.raw`;.;relative;C:\Orca;D:\tools` }, async (path) => {
+    probed.push(path)
+    return path === String.raw`C:\Orca\orca.exe` || path === expected
+  }, { platform: 'win32', execPath: String.raw`C:\Orca\Orca.exe` }), expected)
+  assert.equal(probed.includes(String.raw`C:\Orca\orca.exe`), false)
+  assert.equal(probed.includes(String.raw`relative\orca.exe`), false)
+})
+
+test('Windows PATH skips an app directory with a sibling bundled CLI', async () => {
+  const expected = String.raw`D:\tools\orca.exe`
+  const gui = String.raw`C:\Orca\orca.exe`
+  assert.equal(await resolveCliPath('', { PATH: String.raw`C:\Orca;D:\tools` }, async (path) =>
+    [gui, String.raw`C:\Orca\resources\bin\orca.exe`, expected].includes(path),
+  { platform: 'win32', execPath: '' }), expected)
+})
+
+test('resolves macOS bundle-relative CLI before the standard application install', async () => {
+  const expected = '/Users/me/Apps/Orca.app/Contents/Resources/bin/orca'
+  assert.equal(await resolveCliPath('', {}, async () => true, {
+    platform: 'darwin', execPath: '/Users/me/Apps/Orca.app/Contents/MacOS/Orca'
+  }), expected)
+})
+
+test('resolves standard macOS CLI when the relative bundle is missing', async () => {
+  assert.equal(await resolveCliPath('', {}, async (path) => path === MAC_APP_CLI_PATH, {
+    platform: 'darwin', execPath: '/Other/Orca.app/Contents/MacOS/Orca'
+  }), MAC_APP_CLI_PATH)
+})
+
+test('resolves Linux executable-relative CLI', async () => {
+  const expected = '/opt/Orca/resources/bin/orca'
+  assert.equal(await resolveCliPath('', {}, async (path) => path === expected, {
+    platform: 'linux', execPath: '/opt/Orca/orca'
+  }), expected)
+})
+
+test('falls back to bare orca only after platform candidates fail', async () => {
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    assert.equal(await resolveCliPath(' ', { ORCA_CLI_COMMAND: ' ' }, async () => false, {
+      platform, execPath: ''
+    }), 'orca')
+  }
+})
+
+test('keeps the existing three-argument resolveCliPath API', async () => {
   const yes = async () => true
   const no = async () => false
   assert.equal(await resolveCliPath(' /opt/orca ', { ORCA_CLI_COMMAND: '/env/orca' }, yes), '/opt/orca')
   assert.equal(await resolveCliPath('', { ORCA_CLI_COMMAND: '/env/orca' }, yes), '/env/orca')
-  assert.equal(await resolveCliPath('', {}, yes), MAC_APP_CLI_PATH)
   assert.equal(await resolveCliPath('', {}, no), 'orca')
+})
+
+test('execFile runner strips Electron Node mode, preserves env and uses a safe cwd', async () => {
+  const previous = process.env.ELECTRON_RUN_AS_NODE
+  try {
+    process.env.ELECTRON_RUN_AS_NODE = '1'
+    const expectedEnv = { ...process.env }
+    delete expectedEnv.ELECTRON_RUN_AS_NODE
+    const execFile: ExecFileLike = (_file, _args, options, callback) => {
+      assert.equal(Object.prototype.hasOwnProperty.call(options.env, 'ELECTRON_RUN_AS_NODE'), false)
+      assert.deepEqual(options.env, expectedEnv)
+      assert.equal(options.cwd, tmpdir())
+      assert.equal(options.windowsHide, true)
+      assert.equal(options.encoding, 'utf8')
+      assert.equal(process.env.ELECTRON_RUN_AS_NODE, '1')
+      callback(null, 'ok', '')
+    }
+    assert.equal((await createExecFileRunner(execFile, async () => 'orca')(['bot', 'list'])).exitCode, 0)
+  } finally {
+    if (previous === undefined) delete process.env.ELECTRON_RUN_AS_NODE
+    else process.env.ELECTRON_RUN_AS_NODE = previous
+  }
 })
 
 test('execFile runner passes argv without a shell and bounds time and output', async () => {
