@@ -412,53 +412,61 @@ function workerBadges(item: ItemSummary) {
   ))
 }
 
+/** A label that already says it is the recommendation ("采纳推荐：…", "Recommended: …") needs no caption. */
+const SAYS_RECOMMENDED = /推荐|recommend/i
+
 /**
- * One reply option. A Button label never wraps, so a long option (CJK prose, or a token such as
- * VIS_CLOUD_API_BASE) would run past the decision box in the narrow sidebar. The option text is a
- * wrapping Text in a card that may shrink to any width; a fixed-size IconButton beside it picks it,
- * named with the full option for screen readers and its tooltip.
+ * One reply option, as a choice card: the full option text spans the card (a wrapping Text, since
+ * a Button label never wraps and long CJK or tokens like VIS_CLOUD_API_BASE would overflow the
+ * sidebar), then a footer strip with a quiet "Recommended" caption on the left and a short
+ * "Choose" Button on the right. The recommended card gets an amber hairline and a solid amber
+ * Button that match the decision panel; `accent` draws stark white in Orca's dark theme.
  */
 function optionCard(item: ItemSummary, question: string, r: DecisionReply, key: string, canAct: boolean) {
   const name = `Choose “${r.label}”${r.recommended ? ' (recommended)' : ''}`
+  const caption = r.recommended && !SAYS_RECOMMENDED.test(r.label)
   return (
     <Box
       key={key}
-      direction="row"
-      align="center"
-      gap="sm"
-      border={r.recommended ? 'accent' : true}
+      border={r.recommended ? 'warning' : true}
       background="card"
       radius="md"
-      padding="xs"
-      paddingX="sm"
+      padding="sm"
+      gap="xs"
       maxWidth="100%"
     >
-      <Box grow shrink minWidth={0} gap="none">
+      <Box minWidth={0} gap="none">
         <Text size="sm" weight={r.recommended ? 'medium' : 'regular'}>
           {r.label}
         </Text>
-        {r.recommended || r.detail ? (
-          <Row gap="xs" align="center" wrap>
-            {r.recommended ? <Badge tone="accent">Recommended</Badge> : null}
-            {r.detail ? (
-              <Text size="xs" muted>
-                {r.detail}
-              </Text>
-            ) : null}
-          </Row>
+        {r.detail ? (
+          <Text size="xs" muted>
+            {r.detail}
+          </Text>
         ) : null}
       </Box>
-      <Box shrink={false}>
-        <IconButton
-          icon={r.recommended ? 'star' : 'check'}
-          label={name}
-          tooltip={name}
-          variant={r.recommended ? 'solid' : 'outline'}
-          tone={r.recommended ? 'accent' : 'neutral'}
-          size="sm"
-          disabled={!canAct}
-          onPress={() => sendAction(item, 'answer_decision', { decisionQuestion: question, selectedOption: r.label })}
-        />
+      <Box direction="row" justify="between" align="center" gap="xs" wrap minWidth={0}>
+        <Box grow shrink minWidth={0}>
+          {caption ? (
+            <Text size="xs" weight="medium" tone="warning">
+              ★ Recommended
+            </Text>
+          ) : null}
+        </Box>
+        <Box shrink={false}>
+          <Button
+            key={`pick-${key}`}
+            size="xs"
+            variant={r.recommended ? 'solid' : 'outline'}
+            tone={r.recommended ? 'warning' : 'neutral'}
+            icon="check"
+            tooltip={name}
+            disabled={!canAct}
+            onPress={() => sendAction(item, 'answer_decision', { decisionQuestion: question, selectedOption: r.label })}
+          >
+            Choose
+          </Button>
+        </Box>
       </Box>
     </Box>
   )
@@ -467,55 +475,62 @@ function optionCard(item: ItemSummary, question: string, r: DecisionReply, key: 
 function decisionsBlock(item: ItemSummary, canAct: boolean) {
   const question = item.question
   if (item.status !== 'needs_you' || !question) return null
-  const single = question.decisions.length === 1
+  const total = question.decisions.length
   return (
-    <Box border="warning" background="warning" radius="md" padding="sm">
-      <Stack gap="sm">
+    <Box border="warning" background="warning" radius="md" padding="sm" gap="sm">
+      <Row justify="between" align="center" gap="xs" wrap>
         <Text weight="semibold" tone="warning">
           Needs your decision
         </Text>
-        {question.decisions.length === 0 && question.gist ? <Text size="sm">{question.gist}</Text> : null}
-        {question.decisions.map((decision, qi) => {
-          const replyKey = `${item.number}:reply:${qi}`
-          const reply = draftOf(replyKey)
-          return (
-            <Stack key={`q-${qi}`} gap="xs">
-              <Text size="sm" weight="medium">
-                {decision.question}
-              </Text>
-              {decision.replies.map((r, ri) => optionCard(item, decision.question, r, `r-${qi}-${ri}`, canAct))}
-              <Row gap="xs" align="center" wrap>
-                <Box grow minWidth={160}>
-                  <Input
-                    label={`Your own reply to question ${qi + 1}`}
-                    labelHidden
-                    placeholder="Or write your own reply…"
-                    value={reply}
-                    disabled={!canAct}
-                    onChange={(value) => setDraft(replyKey, value)}
-                    onSubmit={() =>
-                      reply.trim()
-                        ? sendAction(item, 'answer_decision', { decisionQuestion: decision.question, replyText: reply })
-                        : undefined
-                    }
-                  />
-                </Box>
+        {total > 1 ? <Text size="xs" muted>{`${total} questions`}</Text> : null}
+      </Row>
+      {total === 0 && question.gist ? <Text size="sm">{question.gist}</Text> : null}
+      {question.decisions.flatMap((decision, qi) => {
+        const replyKey = `${item.number}:reply:${qi}`
+        const reply = draftOf(replyKey)
+        const send = () =>
+          reply.trim()
+            ? sendAction(item, 'answer_decision', { decisionQuestion: decision.question, replyText: reply })
+            : undefined
+        const group = (
+          <Stack key={`q-${qi}`} gap="xs">
+            {total > 1 ? (
+              <Text size="xs" weight="semibold" muted>{`QUESTION ${qi + 1} OF ${total}`}</Text>
+            ) : null}
+            <Text size="sm" weight="semibold">
+              {decision.question}
+            </Text>
+            {decision.replies.map((r, ri) => optionCard(item, decision.question, r, `r-${qi}-${ri}`, canAct))}
+            <Box direction="row" align="center" gap="xs" wrap minWidth={0}>
+              <Box grow shrink minWidth={140}>
+                <Input
+                  label={`Your own reply to question ${qi + 1}`}
+                  labelHidden
+                  placeholder="Or write your own reply…"
+                  value={reply}
+                  disabled={!canAct}
+                  onChange={(value) => setDraft(replyKey, value)}
+                  onSubmit={send}
+                />
+              </Box>
+              <Box shrink={false}>
                 <Button
+                  key={`send-${qi}`}
                   size="sm"
                   variant="outline"
                   icon="upload"
+                  tooltip={total > 1 ? `Send your reply to question ${qi + 1}` : 'Send your reply'}
                   disabled={!canAct || !reply.trim()}
-                  onPress={() =>
-                    sendAction(item, 'answer_decision', { decisionQuestion: decision.question, replyText: reply })
-                  }
+                  onPress={send}
                 >
-                  {single ? 'Send' : `Send reply ${qi + 1}`}
+                  Send
                 </Button>
-              </Row>
-            </Stack>
-          )
-        })}
-      </Stack>
+              </Box>
+            </Box>
+          </Stack>
+        )
+        return qi > 0 ? [<Separator key={`qs-${qi}`} />, group] : [group]
+      })}
     </Box>
   )
 }

@@ -104,11 +104,10 @@ function clean(v: TestPanel) {
 const button = (text: string | RegExp) => ({ role: 'button', text })
 /** The expand control on an item card: an IconButton, so it matches by its accessible name. */
 const opener = (n: number) => ({ role: 'button', label: `Open #${n}` })
-/** A decision option's pick control: an IconButton named with the full option text. */
-const option = (label: string, recommended = false) => ({
-  role: 'button',
-  label: `Choose “${label}”${recommended ? ' (recommended)' : ''}`
-})
+/** The "Choose" Button in the footer of option `ri` of question `qi`, found by its key. */
+const pick = (qi: number, ri: number) => ({ role: 'button', testId: `pick-r-${qi}-${ri}` })
+/** The custom-reply Send Button of question `qi`. */
+const send = (qi: number) => ({ role: 'button', testId: `send-${qi}` })
 const settings = { role: 'button', label: 'Action Webhook settings' }
 
 test('shows unclosed items by default with KPIs and a needs-you alert', async () => {
@@ -152,7 +151,7 @@ test('filters by tab and searches by #number or keyword', async () => {
   clean(view)
 })
 
-test('long decision options wrap as text instead of living in a Button label', async () => {
+test('long decision options wrap as full-width text above a short Choose button', async () => {
   const w = fakeWorker(longDecisionSnapshot(), { detail: () => longDecisionDetail() })
   view = await mount(panel, { host: w.host })
   await view.press(opener(14))
@@ -165,7 +164,23 @@ test('long decision options wrap as text instead of living in a Button label', a
     assert.notEqual(text?.props.truncate, true)
     assert.equal(view.find({ type: 'Button', text: new RegExp(label.slice(0, 12)) }), null)
   }
-  await view.press(option(LONG_OPTION_3, true))
+  // Every option is picked by a short "Choose" Button in its card's footer, named in its tooltip.
+  assert.equal(view.findAll({ type: 'Button', text: 'Choose' }).length, 4)
+  assert.equal(view.find(pick(1, 0))?.props.tooltip, `Choose “${LONG_OPTION_3}” (recommended)`)
+  // Recommended options are amber, never the stark-white accent; their labels already say 推荐,
+  // so no extra caption or badge repeats it.
+  assert.equal(view.find(pick(1, 0))?.props.tone, 'warning')
+  assert.equal(view.find(pick(1, 1))?.props.variant, 'outline')
+  assert.equal(view.find({ text: '★ Recommended' }), null)
+  assert.equal(view.find({ type: 'Badge', text: 'Recommended' }), null)
+  // Two questions: numbered, each with its own Send, and a Separator between the groups.
+  assert.ok(view.find({ text: 'QUESTION 1 OF 2' }))
+  assert.ok(view.find({ text: 'QUESTION 2 OF 2' }))
+  assert.ok(view.find({ text: '2 questions' }))
+  assert.ok(view.findAll({ type: 'Separator' }).some((e) => e.path.endsWith('.qs-1')))
+  assert.ok(view.find(send(0)))
+  assert.ok(view.find(send(1)))
+  await view.press(pick(1, 0))
   assert.equal(w.actions[0]?.decisionQuestion, LONG_QUESTION_2)
   assert.equal(w.actions[0]?.selectedOption, LONG_OPTION_3)
   clean(view)
@@ -179,13 +194,20 @@ test('expands an item and answers a decision with one press', async () => {
   assert.ok(view.find({ type: 'Markdown' }))
   assert.ok(view.find({ text: 'Please double-check the rollback plan.' }))
   assert.ok(view.find({ text: 'Dry run on staging' }))
-  const recommended = view.find(option('Wait for the review', true))
+  const recommended = view.find(pick(0, 0))
+  assert.equal(recommended?.text, 'Choose')
   assert.equal(recommended?.props.variant, 'solid')
+  assert.equal(recommended?.props.tone, 'warning')
+  assert.equal(view.find(pick(0, 1))?.props.variant, 'outline')
   assert.ok(view.find({ text: 'Wait for the review' }))
-  assert.ok(view.find({ type: 'Badge', text: 'Recommended' }))
+  // A plain label gets a quiet amber caption, not a solid badge.
+  assert.ok(view.find({ type: 'Text', text: '★ Recommended' }))
+  assert.equal(view.find({ type: 'Badge', text: 'Recommended' }), null)
+  // One question: no numbering and no question count.
+  assert.equal(view.find({ text: /^QUESTION 1/ }), null)
   assert.ok(view.find({ text: 'Safer; ships Monday' }))
 
-  await view.press(option('Wait for the review', true))
+  await view.press(pick(0, 0))
   assert.deepEqual(w.actions, [
     {
       bot: BOT,
@@ -197,7 +219,7 @@ test('expands an item and answers a decision with one press', async () => {
   ])
   assert.ok(view.find({ text: 'Pending bot update…' }))
   assert.ok(view.find({ text: 'Sent to the bot. Waiting for it to update the item…' }))
-  assert.equal(view.find(option('Ship tonight'))?.disabled, true)
+  assert.equal(view.find(pick(0, 1))?.disabled, true)
   assert.equal(view.find(button('Mark done'))?.disabled, true)
 
   // The worker reports the item moved: the badge goes and actions unlock.
@@ -211,11 +233,10 @@ test('sends a custom reply', async () => {
   const w = fakeWorker()
   view = await mount(panel, { host: w.host })
   await view.press(opener(6))
-  // One question: the button is just "Send".
-  assert.equal(view.find(button('Send reply 1')), null)
-  assert.equal(view.find(button('Send'))?.disabled, true)
+  assert.equal(view.find(send(0))?.text, 'Send')
+  assert.equal(view.find(send(0))?.disabled, true)
   await view.type({ label: 'Your own reply to question 1' }, 'Ship Monday morning instead')
-  await view.press(button('Send'))
+  await view.press(send(0))
   assert.deepEqual(w.actions[0], {
     bot: BOT,
     action: 'answer_decision',
@@ -415,7 +436,7 @@ test('the expanded card zones its content, renders Markdown and links, and quiet
   clean(view)
 })
 
-test('several questions get numbered Send buttons', async () => {
+test('several questions are numbered groups with a Send each', async () => {
   const two = rawItems({
     6: {
       question: {
@@ -431,9 +452,13 @@ test('several questions get numbered Send buttons', async () => {
   const w = fakeWorker(sampleSnapshot({ items: two }))
   view = await mount(panel, { host: w.host })
   await view.press(opener(6))
-  assert.ok(view.find(button('Send reply 1')))
-  assert.ok(view.find(button('Send reply 2')))
-  assert.equal(view.find(button('Send')), null)
+  assert.ok(view.find({ text: 'QUESTION 1 OF 2' }))
+  assert.ok(view.find({ text: 'QUESTION 2 OF 2' }))
+  assert.equal(view.find(send(1))?.props.tooltip, 'Send your reply to question 2')
+  await view.type({ label: 'Your own reply to question 2' }, 'Not yet')
+  await view.press(send(1))
+  assert.equal(w.actions[0]?.decisionQuestion, 'Second?')
+  assert.equal(w.actions[0]?.replyText, 'Not yet')
   clean(view)
 })
 

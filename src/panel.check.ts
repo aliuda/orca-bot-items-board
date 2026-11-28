@@ -35,6 +35,14 @@ const detailScenario = {
   }
 }
 
+const longDecisionScenario = {
+  persisted: { plugin: { expanded: 14 } },
+  requests: {
+    'board.snapshot': () => longDecisionSnapshot(),
+    'board.detail': () => longDecisionDetail()
+  }
+}
+
 export default defineCheck({
   open_with_needs_you: {
     requests: { 'board.snapshot': () => sampleSnapshot() }
@@ -44,14 +52,10 @@ export default defineCheck({
   detail_and_actions_light: { theme: 'light', ...detailScenario },
   // Long CJK + English options with unbroken tokens (VIS_CLOUD_API_BASE) must wrap inside the
   // decision box in a narrow right sidebar, never run past its border.
-  long_decision_options: {
-    theme: 'dark',
-    persisted: { plugin: { expanded: 14 } },
-    requests: {
-      'board.snapshot': () => longDecisionSnapshot(),
-      'board.detail': () => longDecisionDetail()
-    }
-  },
+  // Two questions, each a numbered group behind a Separator, with full-width option cards and an
+  // amber "Choose" footer button on the recommended one (no white accent border or badge).
+  long_decision_options: { theme: 'dark', ...longDecisionScenario },
+  long_decision_options_light: { theme: 'light', ...longDecisionScenario },
   setup_unconfigured: {
     persisted: { plugin: { expanded: 6 } },
     requests: {
