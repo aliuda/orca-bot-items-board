@@ -14,14 +14,15 @@ import {
   WebhookStore,
   type FetchLike
 } from './action-dispatcher'
-import { setupCommand, statusBarView, type StatusBarView } from './items'
-import { listBots, listItems, showItem, type CliRunner } from './orca-cli'
+import { BOT_STRIP_MAX, setupCommand, statusBarView, type StatusBarView } from './items'
+import { listBots, listItems, OrcaCliError, showItem, type CliRunner, type ItemList } from './orca-cli'
 import {
   ACTION_KINDS,
   emptyCounts,
   type ActionRequest,
   type ActionResult,
   type BotInfo,
+  type BotSummary,
   type Counts,
   type ItemDetail,
   type ItemSummary,
@@ -35,6 +36,7 @@ export const STATUS_ITEM_ID = 'bot-items-status'
 export const PROBE_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000, 20_000]
 export const PENDING_TIMEOUT_MS = 120_000
 export const STARTUP_DELAY_MS = 2_500
+export const PREWARM_DELAY_MS = 150
 export const DEFAULT_POLL_SEC = 15
 export const MIN_POLL_SEC = 5
 export const MAX_POLL_SEC = 300
@@ -59,12 +61,30 @@ export interface BoardDeps {
   probeDelaysMs?: readonly number[]
   pendingTimeoutMs?: number
   startupDelayMs?: number
+  prewarmDelayMs?: number
 }
 
 interface Settings {
   defaultBot: string
   pollIntervalSec: number
   notifyOnNeedsYou: boolean
+}
+
+interface BotCacheEntry {
+  items: ItemSummary[]
+  counts: Counts
+  truncated: boolean
+  fetchedAt: number
+  webhookPreview: string | null
+}
+
+export interface RefreshOptions {
+  /** Skip `orca bot list` when switching to a bot already present in `this.bots`. */
+  skipBotList?: boolean
+  /** Background refresh: avoid flipping `loading: true` when data is already visible. */
+  quiet?: boolean
+  /** Abort and supersede any in-flight refresh for another bot immediately. */
+  supersede?: boolean
 }
 
 export class InputError extends Error {
@@ -112,6 +132,13 @@ export class Board {
 
   private inFlight: Promise<void> | null = null
   private rerun = false
+  private rerunForceBotList = false
+  private rerunLoud = false
+  private fetchGeneration = 0
+  private activeAbort: AbortController | null = null
+  private prewarmTimer: TimerHandle | null = null
+  private prewarmAbort: AbortController | null = null
+  private readonly botCache = new Map<string, BotCacheEntry>()
   private pollTimer: TimerHandle | null = null
   private readonly probeTimers = new Set<TimerHandle>()
   private disposed = false
@@ -138,10 +165,21 @@ export class Board {
 
   dispose(): void {
     this.disposed = true
+    this.fetchGeneration += 1
+    this.activeAbort?.abort()
+    this.activeAbort = null
+    this.cancelPrewarm()
     if (this.pollTimer !== null) this.deps.clearTimer(this.pollTimer)
     this.pollTimer = null
     for (const timer of this.probeTimers) this.deps.clearTimer(timer)
     this.probeTimers.clear()
+  }
+
+  private cancelPrewarm(): void {
+    if (this.prewarmTimer !== null) this.deps.clearTimer(this.prewarmTimer)
+    this.prewarmTimer = null
+    this.prewarmAbort?.abort()
+    this.prewarmAbort = null
   }
 
   private async loadState(): Promise<void> {
@@ -208,7 +246,9 @@ export class Board {
     if (this.pollTimer !== null) this.deps.clearTimer(this.pollTimer)
     this.pollTimer = this.deps.setTimer(() => {
       this.pollTimer = null
-      void this.refresh().finally(() => this.schedulePoll(this.settings.pollIntervalSec * 1000))
+      void this.refresh({ quiet: this.fetchedAt !== null }).finally(() =>
+        this.schedulePoll(this.settings.pollIntervalSec * 1000)
+      )
     }, ms)
   }
 
@@ -216,14 +256,14 @@ export class Board {
     for (const delay of this.deps.probeDelaysMs ?? PROBE_DELAYS_MS) {
       const timer = this.deps.setTimer(() => {
         this.probeTimers.delete(timer)
-        void this.refresh()
+        void this.refresh({ quiet: true })
       }, delay)
       this.probeTimers.add(timer)
     }
     const expiry = this.deps.setTimer(
       () => {
         this.probeTimers.delete(expiry)
-        void this.refresh()
+        void this.refresh({ quiet: true })
       },
       (this.deps.pendingTimeoutMs ?? PENDING_TIMEOUT_MS) + 1_000
     )
@@ -232,29 +272,56 @@ export class Board {
 
   // ---------- reading ----------
 
-  /** Re-reads bots and items. Concurrent calls share one run; a call during a run queues one more. */
-  refresh(): Promise<void> {
+  /**
+   * Re-reads bots and items. Concurrent calls for the same bot share one run and queue at most
+   * one follow-up; `supersede: true` (used on bot switches) immediately aborts any in-flight CLI
+   * call for the previous bot so the new bot starts without waiting.
+   */
+  refresh(options: RefreshOptions = {}): Promise<void> {
     if (this.disposed) return Promise.resolve()
+    if (options.supersede) {
+      this.fetchGeneration += 1
+      this.activeAbort?.abort()
+      this.activeAbort = null
+      this.inFlight = null
+      this.rerun = false
+      this.rerunForceBotList = false
+      this.rerunLoud = false
+    }
     if (this.inFlight) {
       this.rerun = true
+      if (!options.skipBotList) this.rerunForceBotList = true
+      if (!options.quiet) this.rerunLoud = true
       return this.inFlight
     }
-    this.inFlight = (async () => {
+    let nextSkipBotList = options.skipBotList === true
+    let nextQuiet = options.quiet === true
+    let run: Promise<void> | null = null
+    run = (async () => {
       try {
         do {
+          const skipBotList = nextSkipBotList
+          const quiet = nextQuiet
           this.rerun = false
+          this.rerunForceBotList = false
+          this.rerunLoud = false
+          const gen = this.fetchGeneration
           try {
-            await this.refreshOnce()
+            await this.refreshOnce(gen, { skipBotList, quiet })
           } catch (err) {
             // refreshOnce handles CLI errors itself; this guards timers that fire and forget.
             this.orca.log(`refresh crashed: ${describeError(err)}`)
           }
+          if (this.fetchGeneration !== gen) return
+          nextSkipBotList = !this.rerunForceBotList && false
+          nextQuiet = !this.rerunLoud
         } while (this.rerun && !this.disposed)
       } finally {
-        this.inFlight = null
+        if (this.inFlight === run) this.inFlight = null
       }
     })()
-    return this.inFlight
+    this.inFlight = run
+    return run
   }
 
   private pickBot(bots: BotInfo[]): { bot: string | null; warning: string | null } {
@@ -266,38 +333,232 @@ export class Board {
     return { bot: names[0] ?? null, warning }
   }
 
-  private async refreshOnce(): Promise<void> {
-    this.loading = true
-    this.publish()
+  private saveCurrentBotCache(): void {
+    if (!this.bot || this.fetchedAt === null) return
+    this.botCache.set(this.bot, {
+      items: this.items,
+      counts: this.counts,
+      truncated: this.truncated,
+      fetchedAt: this.fetchedAt,
+      webhookPreview: this.webhookPreview
+    })
+  }
+
+  private hydrateBot(bot: string | null): boolean {
+    const cached = bot ? (this.botCache.get(bot) ?? null) : null
+    this.bot = bot
+    if (cached) {
+      this.items = cached.items
+      this.counts = cached.counts
+      this.truncated = cached.truncated
+      this.fetchedAt = cached.fetchedAt
+      this.webhookPreview = cached.webhookPreview
+      return true
+    }
+    this.items = []
+    this.counts = emptyCounts()
+    this.truncated = false
+    this.fetchedAt = null
+    this.webhookPreview = null
+    return false
+  }
+
+  private pruneBotCache(): void {
+    if (this.bots.length === 0) return
+    const valid = new Set(this.bots.map((b) => b.name))
+    for (const name of this.botCache.keys()) {
+      if (!valid.has(name)) this.botCache.delete(name)
+    }
+  }
+
+  /**
+   * For small bot lists (`2..BOT_STRIP_MAX`), quietly pre-warms uncached sibling bots in the
+   * background so even the first switch to another bot is an instant cache hit and inactive pills
+   * show live counts. Never flashes `loading: true` and cancels cleanly on switch or dispose.
+   */
+  private schedulePrewarm(): void {
+    if (this.disposed || this.bots.length <= 1 || this.bots.length > BOT_STRIP_MAX) return
+    if (this.prewarmTimer !== null || this.prewarmAbort !== null) return
+    const hasMissing = this.bots.some((b) => b.name !== this.bot && !this.botCache.has(b.name))
+    if (!hasMissing) return
+    this.prewarmTimer = this.deps.setTimer(() => {
+      this.prewarmTimer = null
+      void this.runPrewarm()
+    }, this.deps.prewarmDelayMs ?? PREWARM_DELAY_MS)
+  }
+
+  private async runPrewarm(): Promise<void> {
+    if (this.disposed || this.bots.length <= 1 || this.bots.length > BOT_STRIP_MAX) return
+    const targets = this.bots.map((b) => b.name).filter((name) => name !== this.bot && !this.botCache.has(name))
+    if (targets.length === 0) return
+    const controller = new AbortController()
+    this.prewarmAbort = controller
+    const { signal } = controller
+    let updated = false
     try {
-      await this.readSettings()
-      this.bots = await listBots(this.deps.runner)
-      const { bot, warning } = this.pickBot(this.bots)
-      if (bot !== this.bot) {
-        this.items = []
-        this.counts = emptyCounts()
-        this.truncated = false
+      await Promise.allSettled(
+        targets.map(async (name) => {
+          const [list, webhookUrl] = await Promise.all([
+            listItems(this.deps.runner, name, { signal }),
+            this.webhooks.get(name)
+          ])
+          if (this.disposed || signal.aborted || name === this.bot || this.botCache.has(name)) return
+          this.botCache.set(name, {
+            items: list.items,
+            counts: list.counts,
+            truncated: list.truncated,
+            fetchedAt: this.deps.now(),
+            webhookPreview: maskWebhookUrl(webhookUrl)
+          })
+          updated = true
+        })
+      )
+    } finally {
+      if (this.prewarmAbort === controller) this.prewarmAbort = null
+      if (updated && !this.disposed) this.publish()
+    }
+  }
+
+  private isCurrent(gen: number, signal: AbortSignal): boolean {
+    return !this.disposed && !signal.aborted && gen === this.fetchGeneration
+  }
+
+  private async refreshOnce(gen: number, options: { skipBotList: boolean; quiet: boolean }): Promise<void> {
+    const controller = new AbortController()
+    this.activeAbort = controller
+    const { signal } = controller
+    const stale = (): boolean => !this.isCurrent(gen, signal)
+
+    if (!options.quiet || this.fetchedAt === null) {
+      this.loading = true
+      this.publish()
+    }
+    try {
+      const settingsTask = this.readSettings()
+      let targetBot: string | null = null
+      let warning: string | null = null
+      let prefetchedList: { ok: true; value: ItemList } | { ok: false; error: unknown } | null = null
+      let prefetchedWebhook: string | null | undefined
+
+      if (options.skipBotList && this.selectedBot && this.bots.some((b) => b.name === this.selectedBot)) {
+        targetBot = this.selectedBot
+      } else {
+        // When refreshing a bot we already know exists, overlap `bot list` and `bot item list`
+        // so full refreshes pay one CLI round-trip instead of two sequential ones.
+        const speculativeBot =
+          this.bot && (this.selectedBot === null || this.selectedBot === this.bot) ? this.bot : null
+        if (speculativeBot) {
+          const [, bots, listResult, webhookUrl] = await Promise.all([
+            settingsTask,
+            listBots(this.deps.runner, signal),
+            listItems(this.deps.runner, speculativeBot, { signal }).then(
+              (value) => ({ ok: true as const, value }),
+              (error: unknown) => ({ ok: false as const, error })
+            ),
+            this.webhooks.get(speculativeBot)
+          ])
+          if (stale()) return
+          this.bots = bots
+          this.pruneBotCache()
+          const picked = this.pickBot(this.bots)
+          targetBot = picked.bot
+          warning = picked.warning
+          if (targetBot === speculativeBot) {
+            prefetchedList = listResult
+            prefetchedWebhook = webhookUrl
+          } else {
+            this.saveCurrentBotCache()
+            this.hydrateBot(targetBot)
+          }
+        } else {
+          const [, bots] = await Promise.all([settingsTask, listBots(this.deps.runner, signal)])
+          if (stale()) return
+          this.bots = bots
+          this.pruneBotCache()
+          const picked = this.pickBot(this.bots)
+          targetBot = picked.bot
+          warning = picked.warning
+          if (targetBot !== this.bot) {
+            this.saveCurrentBotCache()
+            this.hydrateBot(targetBot)
+          }
+        }
       }
-      this.bot = bot
+
       if (warning) this.addNotice('warning', warning, `default-bot:${this.settings.defaultBot}`)
-      if (bot) {
-        const list = await listItems(this.deps.runner, bot)
+
+      if (targetBot) {
+        let list: ItemList
+        let webhookUrl: string | null
+        if (prefetchedList) {
+          if (!prefetchedList.ok) throw prefetchedList.error
+          list = prefetchedList.value
+          webhookUrl = prefetchedWebhook ?? null
+        } else {
+          const [fetchedList, fetchedWebhook] = await Promise.all([
+            listItems(this.deps.runner, targetBot, { signal }),
+            this.webhooks.get(targetBot),
+            settingsTask
+          ])
+          list = fetchedList
+          webhookUrl = fetchedWebhook
+        }
+        const fetchedAt = this.deps.now()
+        const webhookPreview = maskWebhookUrl(webhookUrl)
+        if (stale()) {
+          // Even if the user already switched away, store completed non-aborted results in cache.
+          if (!signal.aborted && !this.disposed) {
+            this.botCache.set(targetBot, {
+              items: list.items,
+              counts: list.counts,
+              truncated: list.truncated,
+              fetchedAt,
+              webhookPreview
+            })
+          }
+          return
+        }
+        this.bot = targetBot
         this.items = list.items
         this.counts = list.counts
         this.truncated = list.truncated
-        await this.afterItems(bot)
+        this.webhookPreview = webhookPreview
+        this.fetchedAt = fetchedAt
+        this.botCache.set(targetBot, {
+          items: list.items,
+          counts: list.counts,
+          truncated: list.truncated,
+          fetchedAt,
+          webhookPreview
+        })
+        await this.afterItems(targetBot)
+        if (stale()) return
+      } else {
+        await settingsTask
+        if (stale()) return
+        this.webhookPreview = null
+        this.fetchedAt = this.deps.now()
       }
-      this.webhookPreview = bot ? maskWebhookUrl(await this.webhooks.get(bot)) : null
-      this.fetchedAt = this.deps.now()
       this.error = null
     } catch (err) {
+      if (stale()) return
+      if (options.skipBotList && err instanceof OrcaCliError && err.code === 'not_found') {
+        await this.refreshOnce(gen, { skipBotList: false, quiet: options.quiet })
+        return
+      }
       this.error = describeError(err)
       this.orca.log(`refresh failed: ${this.error}`)
     } finally {
-      this.loading = false
-      await this.expirePending()
-      await this.updateStatusBar()
-      this.publish()
+      if (this.activeAbort === controller) this.activeAbort = null
+      if (!stale()) {
+        this.loading = false
+        await this.expirePending()
+        if (!stale()) {
+          await this.updateStatusBar()
+          this.publish()
+          if (this.error === null) this.schedulePrewarm()
+        }
+      }
     }
   }
 
@@ -386,10 +647,30 @@ export class Board {
 
   // ---------- outputs ----------
 
+  private botSummaries(): Record<string, BotSummary> {
+    const out: Record<string, BotSummary> = {}
+    for (const [name, entry] of this.botCache) {
+      out[name] = {
+        open: entry.counts.open,
+        needs_you: entry.counts.needs_you,
+        in_progress: entry.counts.in_progress
+      }
+    }
+    if (this.bot && this.fetchedAt !== null) {
+      out[this.bot] = {
+        open: this.counts.open,
+        needs_you: this.counts.needs_you,
+        in_progress: this.counts.in_progress
+      }
+    }
+    return out
+  }
+
   snapshot(): Snapshot {
     return {
       bots: this.bots,
       bot: this.bot,
+      botSummaries: this.botSummaries(),
       items: this.items,
       counts: this.counts,
       truncated: this.truncated,
@@ -457,9 +738,28 @@ export class Board {
   async selectBot(name: string): Promise<Snapshot> {
     const bot = name.trim()
     if (!bot) throw new InputError('Pick a bot.')
+
+    const knownBot = this.bots.some((b) => b.name === bot)
+    const changed = bot !== this.bot || this.selectedBot !== bot
     this.selectedBot = bot
+    this.error = null
+
+    let hasCache = this.bot === bot && this.fetchedAt !== null
+    if (changed) {
+      this.saveCurrentBotCache()
+      hasCache = this.hydrateBot(bot)
+      this.loading = !hasCache
+      if (!hasCache) this.cancelPrewarm()
+    }
+
     await this.orca.storage.set(STORAGE_KEYS.selectedBot, bot)
-    await this.refresh()
+
+    // Start refresh right away (skipping `bot list` when `bot` is already known) without
+    // blocking the switch response: cached bots render instantly and revalidate in the background,
+    // while uncached bots switch immediately into a clean loading state.
+    void this.refresh({ skipBotList: knownBot, quiet: hasCache, supersede: changed })
+    void this.updateStatusBar()
+    this.publish()
     return this.snapshot()
   }
 
@@ -481,6 +781,7 @@ export class Board {
       counts.closed = counts.done + counts.canceled
       this.counts = counts
     }
+    this.saveCurrentBotCache()
     return true
   }
 
@@ -520,7 +821,10 @@ export class Board {
       this.orca.log(error)
       return { ok: false, error, snapshot: this.snapshot() }
     }
-    if (name === this.bot) this.webhookPreview = maskWebhookUrl(await this.webhooks.get(name))
+    const preview = maskWebhookUrl(await this.webhooks.get(name))
+    const cached = this.botCache.get(name)
+    if (cached) cached.webhookPreview = preview
+    if (name === this.bot) this.webhookPreview = preview
     this.publish()
     return { ok: true, error: null, snapshot: this.snapshot() }
   }

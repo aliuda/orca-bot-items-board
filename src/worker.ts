@@ -19,22 +19,36 @@ async function isExecutable(path: string): Promise<boolean> {
   }
 }
 
-function defaultDeps(orca: OrcaWorkerApi): BoardDeps {
-  const cliPath = async (): Promise<string> => {
-    const override = await orca.settings.get('orcaCliPath')
-    return resolveCliPath(typeof override === 'string' ? override : '', process.env, isExecutable, {
-      platform: process.platform,
-      execPath: process.execPath
-    })
+function defaultDeps(orca: OrcaWorkerApi): { deps: BoardDeps; clearCliPathCache: () => void } {
+  let cachedCliPath: Promise<string> | null = null
+  const cliPath = (): Promise<string> => {
+    if (!cachedCliPath) {
+      cachedCliPath = (async () => {
+        const override = await orca.settings.get('orcaCliPath')
+        return resolveCliPath(typeof override === 'string' ? override : '', process.env, isExecutable, {
+          platform: process.platform,
+          execPath: process.execPath
+        })
+      })().catch((err: unknown) => {
+        cachedCliPath = null
+        throw err
+      })
+    }
+    return cachedCliPath
   }
   return {
-    runner: createExecFileRunner(execFile as unknown as ExecFileLike, cliPath),
-    fetch: (url, init) => fetch(url, init),
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    now: () => Date.now(),
-    newId: () => crypto.randomUUID(),
-    setTimer: (fn, ms) => setTimeout(fn, ms),
-    clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>)
+    deps: {
+      runner: createExecFileRunner(execFile as unknown as ExecFileLike, cliPath),
+      fetch: (url, init) => fetch(url, init),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      now: () => Date.now(),
+      newId: () => crypto.randomUUID(),
+      setTimer: (fn, ms) => setTimeout(fn, ms),
+      clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>)
+    },
+    clearCliPathCache: () => {
+      cachedCliPath = null
+    }
   }
 }
 
@@ -53,7 +67,8 @@ export function currentBoard(): Board | null {
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  const live = new Board(orca, { ...defaultDeps(orca), ...(depsOverride ?? {}) })
+  const { deps, clearCliPathCache } = defaultDeps(orca)
+  const live = new Board(orca, { ...deps, ...(depsOverride ?? {}) })
   board = live
 
   disposers.push(
@@ -75,6 +90,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return `${live.summaryLine()}\nThe board is the “Bot Items” tab in the right sidebar.`
     }),
     orca.settings.onDidChange(({ key }) => {
+      if (key === 'orcaCliPath') clearCliPathCache()
       live.onSettingsChanged(key).catch((err: unknown) => {
         orca.log(`settings change failed: ${err instanceof Error ? err.message : String(err)}`)
       })

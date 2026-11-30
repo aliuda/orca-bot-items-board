@@ -1,6 +1,101 @@
 // Pure helpers shared by the worker and the panel: filtering, search, labels, status-bar text
 // and the setup command. No Node built-ins and no host calls here.
-import { isOpenStatus, type Counts, type ItemStatus, type ItemSummary } from './types'
+import { isOpenStatus, type BotInfo, type BotSummary, type Counts, type ItemStatus, type ItemSummary } from './types'
+
+/** Show a 1-click bot pill strip up to this many bots; fall back to `<Select>` above it. */
+export const BOT_STRIP_MAX = 4
+
+/**
+ * Distinct identity icons from Orca's `IconName` catalog for bot pills. Deliberately excludes
+ * generic `bot` and status/action icons (`bell`, `pause`, `check`, `warning`, `error`, `layers`)
+ * so each bot keeps a recognizable silhouette that never collides with status cues.
+ */
+export type BotAvatarIcon =
+  | 'rocket'
+  | 'zap'
+  | 'star'
+  | 'lightbulb'
+  | 'globe'
+  | 'puzzle'
+  | 'terminal'
+  | 'blocks'
+
+export const BOT_AVATAR_ICONS: readonly BotAvatarIcon[] = [
+  'rocket',
+  'zap',
+  'star',
+  'lightbulb',
+  'globe',
+  'puzzle',
+  'terminal',
+  'blocks'
+]
+
+function hashBotName(name: string): number {
+  const normalized = name.trim().toLowerCase()
+  let hash = 2166136261
+  for (let i = 0; i < normalized.length; i++) {
+    hash ^= normalized.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return hash >>> 0
+}
+
+/** Deterministic avatar icon for one bot name. */
+export function botAvatarIcon(name: string): BotAvatarIcon {
+  return BOT_AVATAR_ICONS[hashBotName(name) % BOT_AVATAR_ICONS.length]!
+}
+
+/**
+ * Deterministic, collision-free avatar icons for a visible bot list: each bot starts at its
+ * name-hashed slot and probes forward if an earlier bot already claimed it, so bots in the
+ * 2–4 pill strip never share an identical icon.
+ */
+export function botAvatarIcons(bots: readonly BotInfo[]): Map<string, BotAvatarIcon> {
+  const assigned = new Map<string, BotAvatarIcon>()
+  const used = new Set<BotAvatarIcon>()
+  const total = BOT_AVATAR_ICONS.length
+  for (const bot of bots) {
+    const start = hashBotName(bot.name) % total
+    let chosen = BOT_AVATAR_ICONS[start]!
+    for (let offset = 0; offset < total; offset++) {
+      const candidate = BOT_AVATAR_ICONS[(start + offset) % total]!
+      if (!used.has(candidate)) {
+        chosen = candidate
+        break
+      }
+    }
+    assigned.set(bot.name, chosen)
+    used.add(chosen)
+  }
+  return assigned
+}
+
+/** Compact label for a 1-click bot pill: name plus needs-you or open count when known. */
+export function botPillLabel(bot: BotInfo, summary: BotSummary | undefined): string {
+  if (bot.paused) return `${bot.name} (paused)`
+  if (!summary) return bot.name
+  if (summary.needs_you > 0) return `${bot.name} · ● ${summary.needs_you}`
+  if (summary.open > 0) return `${bot.name} · ${summary.open}`
+  return bot.name
+}
+
+/** Hover/focus tooltip for a 1-click bot pill with full agent and status breakdown. */
+export function botPillTooltip(bot: BotInfo, summary: BotSummary | undefined, active: boolean): string {
+  const parts: string[] = [bot.name]
+  if (bot.agent) parts.push(bot.agent)
+  if (bot.paused) parts.push('paused')
+  if (summary) {
+    const counts: string[] = []
+    if (summary.needs_you > 0) counts.push(`${summary.needs_you} needs you`)
+    if (summary.in_progress > 0) counts.push(`${summary.in_progress} active`)
+    if (counts.length === 0 && summary.open > 0) counts.push(`${summary.open} open`)
+    parts.push(counts.length > 0 ? counts.join(', ') : 'all clear')
+  } else if (!active) {
+    parts.push('click to switch')
+  }
+  return parts.join(' · ')
+}
 
 export type FilterKey = 'open' | 'needs_you' | 'all' | 'closed'
 

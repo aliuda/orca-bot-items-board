@@ -110,6 +110,7 @@ const pick = (qi: number, ri: number) => ({ role: 'button', testId: `pick-r-${qi
 /** The custom-reply Send Button of question `qi`. */
 const send = (qi: number) => ({ role: 'button', testId: `send-${qi}` })
 const settings = { role: 'button', label: 'Action Webhook settings' }
+const botPill = (name: string) => ({ role: 'button', testId: `bot-${name}` })
 
 test('shows unclosed items by default with KPIs and a needs-you alert', async () => {
   const w = fakeWorker()
@@ -364,12 +365,77 @@ test('a worker that cannot answer shows a retryable error', async () => {
   assert.deepEqual(view.refusals, [])
 })
 
-test('the bot switcher asks the worker to switch', async () => {
-  const w = fakeWorker()
+test('2-4 bots render a 1-click Bot Pill Strip with cached counts and no Select dropdown', async () => {
+  const w = fakeWorker(
+    sampleSnapshot({
+      bots: [
+        { name: BOT, agent: 'claude', paused: false },
+        { name: OTHER_BOT, agent: 'codex', paused: false },
+        { name: 'Echo', agent: 'claude', paused: true }
+      ],
+      botSummaries: {
+        [BOT]: { open: 4, needs_you: 1, in_progress: 1 },
+        [OTHER_BOT]: { open: 3, needs_you: 2, in_progress: 1 }
+      }
+    })
+  )
   view = await mount(panel, { host: w.host })
-  await view.select({ label: 'Bot' }, OTHER_BOT)
+  assert.equal(view.find({ label: 'Bot' }), null)
+  const atlas = view.find(botPill(BOT))!
+  const nova = view.find(botPill(OTHER_BOT))!
+  const echo = view.find(botPill('Echo'))!
+  assert.equal(atlas.props.variant, 'solid')
+  assert.equal(atlas.props.tone, 'accent')
+  assert.equal(atlas.text, `${BOT} · ● 1`)
+  assert.equal(nova.props.variant, 'outline')
+  assert.equal(nova.props.tone, 'warning')
+  // Each active/unpaused bot keeps its own distinctive non-generic icon (never overwritten with `bot` or `bell`).
+  assert.notEqual(atlas.props.icon, 'bot')
+  assert.notEqual(nova.props.icon, 'bot')
+  assert.notEqual(nova.props.icon, 'bell')
+  assert.notEqual(atlas.props.icon, nova.props.icon)
+  assert.equal(nova.text, `${OTHER_BOT} · ● 2`)
+  assert.equal(echo.props.variant, 'ghost')
+  assert.equal(echo.props.tone, 'neutral')
+  assert.equal(echo.props.icon, 'pause')
+  assert.equal(echo.text, 'Echo (paused)')
+
+  // One press switches immediately: Nova becomes solid accent, Atlas recedes to outline warning (it has needs_you),
+  // and Nova keeps the exact same distinctive icon when active.
+  const novaIconBefore = nova.props.icon
+  await view.press(botPill(OTHER_BOT))
   assert.deepEqual(w.selects, [OTHER_BOT])
-  assert.equal(view.valueOf({ label: 'Bot' }), OTHER_BOT)
+  assert.equal(view.find(botPill(OTHER_BOT))?.props.variant, 'solid')
+  assert.equal(view.find(botPill(OTHER_BOT))?.props.tone, 'accent')
+  assert.equal(view.find(botPill(OTHER_BOT))?.props.icon, novaIconBefore)
+  assert.equal(view.find(botPill(BOT))?.props.variant, 'outline')
+  assert.equal(view.find(botPill(BOT))?.props.tone, 'warning')
+  clean(view)
+})
+
+test('bots sharing the same agent (e.g. Rotta and ayuta on antigravity) get distinct avatar icons', async () => {
+  const w = fakeWorker(
+    sampleSnapshot({
+      bot: 'Rotta',
+      bots: [
+        { name: 'Rotta', agent: 'antigravity', paused: false },
+        { name: 'ayuta', agent: 'antigravity', paused: false }
+      ],
+      botSummaries: {
+        Rotta: { open: 4, needs_you: 1, in_progress: 2 },
+        ayuta: { open: 2, needs_you: 1, in_progress: 0 }
+      }
+    })
+  )
+  view = await mount(panel, { host: w.host })
+  const rotta = view.find(botPill('Rotta'))!
+  const ayuta = view.find(botPill('ayuta'))!
+  assert.notEqual(rotta.props.icon, ayuta.props.icon)
+  assert.notEqual(rotta.props.icon, 'bot')
+  assert.notEqual(ayuta.props.icon, 'bot')
+  assert.notEqual(ayuta.props.icon, 'bell')
+  assert.equal(ayuta.props.tone, 'warning')
+  assert.equal(ayuta.text, 'ayuta · ● 1')
   clean(view)
 })
 
@@ -558,5 +624,176 @@ test('an empty lane recedes to a muted count', async () => {
   const waiting = view.find({ testId: 'kpi-waiting' })!
   assert.equal(waiting.props.border, true)
   assert.equal(waiting.props.background, 'none')
+  clean(view)
+})
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (err: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+test('single bot-pill click updates active pill immediately, ignores stale pushes, and uses cache on return', async () => {
+  const atlasSnap = sampleSnapshot()
+  const novaItem: ItemSummary = { ...atlasSnap.items[0]!, number: 99, title: 'Nova exclusive task' }
+  const novaSnap = sampleSnapshot({
+    bot: OTHER_BOT,
+    items: [novaItem],
+    counts: { needs_you: 0, in_progress: 1, waiting: 0, planned: 0, done: 0, canceled: 0, open: 1, closed: 0 }
+  })
+
+  const pendingSelects: { bot: string; gate: ReturnType<typeof deferred<Snapshot>> }[] = []
+  const host = mockHost({
+    requests: {
+      'board.snapshot': () => atlasSnap,
+      'board.selectBot': ({ bot }) => {
+        const gate = deferred<Snapshot>()
+        pendingSelects.push({ bot, gate })
+        return gate.promise
+      },
+      'board.detail': ({ number }) => sampleDetail(number)
+    }
+  })
+
+  view = await mount(panel, { host })
+  assert.equal(view.find(botPill(BOT))?.props.variant, 'solid')
+
+  // One click to switch to OTHER_BOT while worker RPC is still in flight.
+  const firstSwitch = view.press(botPill(OTHER_BOT))
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(pendingSelects.length, 1)
+  // Active pill and header badge update immediately (no snap-back to Atlas) and show a loading Skeleton.
+  assert.equal(view.find(botPill(OTHER_BOT))?.props.variant, 'solid')
+  assert.equal(view.find(botPill(OTHER_BOT))?.props.tone, 'accent')
+  assert.notEqual(view.find(botPill(BOT))?.props.variant, 'solid')
+  assert.equal(view.find({ type: 'Badge', text: OTHER_BOT })?.text, OTHER_BOT)
+  assert.ok(view.find({ type: 'Skeleton' }))
+
+  // A stale `board.updated` for the old bot arriving mid-switch must NOT snap the switcher back!
+  const stalePost = view.post('board.updated', { ...atlasSnap, loading: true })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(view.find(botPill(OTHER_BOT))?.props.variant, 'solid')
+  assert.equal(view.find({ text: '#6 Database migration rollout' }), null)
+
+  // Worker resolves with Nova's data.
+  pendingSelects[0]!.gate.resolve(novaSnap)
+  await Promise.all([firstSwitch, stalePost])
+  assert.equal(view.find(botPill(OTHER_BOT))?.props.variant, 'solid')
+  assert.ok(view.find({ text: '#99 Nova exclusive task' }))
+
+  // Switch back to Atlas while worker RPC is still in flight: cached Atlas items render immediately!
+  const backSwitch = view.press(botPill(BOT))
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(pendingSelects.length, 2)
+  assert.equal(view.find(botPill(BOT))?.props.variant, 'solid')
+  assert.ok(view.find({ text: '#6 Database migration rollout' }))
+  assert.equal(view.find({ type: 'Skeleton' }), null)
+
+  pendingSelects[1]!.gate.resolve(atlasSnap)
+  await backSwitch
+  assert.equal(view.find(botPill(BOT))?.props.variant, 'solid')
+  clean(view)
+})
+
+test('5+ bots fall back to Select dropdown and switch reliably in one selection', async () => {
+  const fiveBots = [
+    { name: BOT, agent: 'claude', paused: false },
+    { name: OTHER_BOT, agent: 'codex', paused: false },
+    { name: 'Zephyr', agent: 'claude', paused: false },
+    { name: 'Echo', agent: 'codex', paused: false },
+    { name: 'Orion', agent: 'claude', paused: false }
+  ]
+  const atlasSnap = sampleSnapshot({ bots: fiveBots })
+  const novaSnap = sampleSnapshot({
+    bots: fiveBots,
+    bot: OTHER_BOT,
+    items: [{ ...atlasSnap.items[0]!, number: 88, title: 'Orion-era Nova task' }]
+  })
+
+  const gate = deferred<Snapshot>()
+  const host = mockHost({
+    requests: {
+      'board.snapshot': () => atlasSnap,
+      'board.selectBot': () => gate.promise
+    }
+  })
+
+  view = await mount(panel, { host })
+  assert.equal(view.find(botPill(BOT)), null)
+  assert.equal(view.valueOf({ label: 'Bot' }), BOT)
+
+  const switching = view.select({ label: 'Bot' }, OTHER_BOT)
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(view.valueOf({ label: 'Bot' }), OTHER_BOT)
+  const stale = view.post('board.updated', { ...atlasSnap, loading: true })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(view.valueOf({ label: 'Bot' }), OTHER_BOT)
+
+  gate.resolve(novaSnap)
+  await Promise.all([switching, stale])
+  assert.equal(view.valueOf({ label: 'Bot' }), OTHER_BOT)
+  assert.ok(view.find({ text: '#88 Orion-era Nova task' }))
+  clean(view)
+})
+
+test('rapid bot switches ignore out-of-order selectBot responses and stale item details', async () => {
+  const thirdBot = 'Zephyr'
+  const bots = [
+    { name: BOT, agent: 'claude', paused: false },
+    { name: OTHER_BOT, agent: 'codex', paused: false },
+    { name: thirdBot, agent: 'claude', paused: false }
+  ]
+  const atlasSnap = sampleSnapshot({ bots })
+  const novaSnap = sampleSnapshot({
+    bots,
+    bot: OTHER_BOT,
+    items: [{ ...atlasSnap.items[0]!, number: 11, title: 'Nova stale item' }]
+  })
+  const zephyrSnap = sampleSnapshot({
+    bots,
+    bot: thirdBot,
+    items: [{ ...atlasSnap.items[0]!, number: 22, title: 'Zephyr target item' }]
+  })
+
+  const selectGates = new Map<string, ReturnType<typeof deferred<Snapshot>>>()
+  const detailGate = deferred<ItemDetail>()
+  const host = mockHost({
+    requests: {
+      'board.snapshot': () => atlasSnap,
+      'board.selectBot': ({ bot }) => {
+        const gate = deferred<Snapshot>()
+        selectGates.set(bot, gate)
+        return gate.promise
+      },
+      'board.detail': () => detailGate.promise
+    }
+  })
+
+  view = await mount(panel, { host })
+  // Expand item #6 on Atlas so a slow detail request is in flight.
+  const openPress = view.press(opener(6))
+  await new Promise((r) => setTimeout(r, 10))
+  // Rapidly switch Atlas -> Nova -> Zephyr via 1-click pills.
+  const toNova = view.press(botPill(OTHER_BOT))
+  await new Promise((r) => setTimeout(r, 10))
+  const toZephyr = view.press(botPill(thirdBot))
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(view.find(botPill(thirdBot))?.props.variant, 'solid')
+
+  // Resolve Zephyr first, then out-of-order Nova, then stale Atlas detail.
+  selectGates.get(thirdBot)!.resolve(zephyrSnap)
+  await new Promise((r) => setTimeout(r, 10))
+  selectGates.get(OTHER_BOT)!.resolve(novaSnap)
+  detailGate.resolve(sampleDetail(6))
+  await Promise.all([openPress, toNova, toZephyr])
+
+  assert.equal(view.find(botPill(thirdBot))?.props.variant, 'solid')
+  assert.ok(view.find({ text: '#22 Zephyr target item' }), JSON.stringify(view.summary()))
+  assert.equal(view.find({ text: '#11 Nova stale item' }), null)
+  assert.equal(view.find({ text: 'Migration applied in production with zero downtime' }), null)
   clean(view)
 })

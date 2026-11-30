@@ -3,7 +3,7 @@
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { FetchLike } from './action-dispatcher'
 import { WEBHOOK_SECRET_KEY } from './action-dispatcher'
-import { PENDING_TIMEOUT_MS, STATUS_ITEM_ID } from './board'
+import { PENDING_TIMEOUT_MS, PREWARM_DELAY_MS, STATUS_ITEM_ID } from './board'
 import {
   BOT,
   boardRoute,
@@ -383,4 +383,354 @@ test('a fresher row from item show updates counts; another bot’s item is refus
   await assert.rejects(worker.request('board.detail', { number: 5 }), (err: unknown) =>
     String((err as Error)?.message ?? err).includes(`belongs to ${OTHER_BOT}`)
   )
+})
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (err: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+test('bot switch skips redundant bot list, serves per-bot cache immediately, and revalidates in background', async () => {
+  const bots = [BOT, OTHER_BOT]
+  const novaItems: Record<string, unknown>[] = [
+    {
+      ...rawItems()[0]!,
+      number: 99,
+      owner: { botId: 'bot-1', name: OTHER_BOT },
+      title: 'Nova backlog item'
+    }
+  ]
+  let atlasItems = rawItems()
+  const calls: string[][] = []
+  let pendingNova: ReturnType<typeof deferred<string>> | null = null
+  let pendingAtlasReval: ReturnType<typeof deferred<string>> | null = null
+
+  main.setDepsForTesting({
+    runner: async (args) => {
+      calls.push([...args])
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { bots: bots.map((name, i) => ({ id: `bot-${i}`, name, agent: 'claude', paused: false })) }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const botName = args[args.indexOf('--bot') + 1]
+        if (botName === OTHER_BOT && pendingNova) {
+          const out = await pendingNova.promise
+          return { stdout: out, stderr: '', exitCode: 0 }
+        }
+        if (botName === BOT && pendingAtlasReval) {
+          const out = await pendingAtlasReval.promise
+          return { stdout: out, stderr: '', exitCode: 0 }
+        }
+        const rows = botName === OTHER_BOT ? novaItems : atlasItems
+        const counts: Record<string, number> = {}
+        for (const row of rows) counts[String(row.status)] = (counts[String(row.status)] ?? 0) + 1
+        return {
+          stdout: JSON.stringify({ ok: true, result: { botName, items: rows, counts } }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      return { stdout: '', stderr: 'unexpected', exitCode: 2 }
+    },
+    fetch: async () => ({ status: 200, text: async () => '' }),
+    sleep: async () => undefined,
+    now: () => T0,
+    newId: () => 'id1',
+    setTimer: () => 1,
+    clearTimer: () => undefined
+  })
+
+  worker = await mountWorker(main)
+  const initial = await worker.request('board.snapshot', {})
+  assert.equal(initial.bot, BOT)
+  assert.equal(initial.items.length, 6)
+
+  // First (cold) switch to OTHER_BOT: returns immediately with bot=OTHER_BOT and skips `bot list`.
+  calls.length = 0
+  pendingNova = deferred<string>()
+  const coldSwitch = await worker.request('board.selectBot', { bot: OTHER_BOT })
+  assert.equal(coldSwitch.bot, OTHER_BOT)
+  assert.equal(coldSwitch.loading, true)
+  assert.equal(coldSwitch.fetchedAt, null)
+  assert.equal(calls.some((c) => c[0] === 'bot' && c[1] === 'list'), false)
+  assert.equal(calls.some((c) => c[0] === 'bot' && c[1] === 'item' && c[2] === 'list' && c.includes(OTHER_BOT)), true)
+
+  // Complete Nova's background fetch.
+  pendingNova.resolve(
+    JSON.stringify({ ok: true, result: { botName: OTHER_BOT, items: novaItems, counts: { in_progress: 1 } } })
+  )
+  await main.currentBoard()!.getSnapshot()
+  const afterNova = await worker.request('board.snapshot', {})
+  assert.equal(afterNova.bot, OTHER_BOT)
+  assert.equal(afterNova.items[0]?.title, 'Nova backlog item')
+
+  // Warm switch back to BOT: returns Atlas's cached items immediately while revalidating in background!
+  calls.length = 0
+  pendingNova = null
+  pendingAtlasReval = deferred<string>()
+  atlasItems = rawItems({ 7: { title: 'Updated billing export' } })
+  const warmSwitch = await worker.request('board.selectBot', { bot: BOT })
+  assert.equal(warmSwitch.bot, BOT)
+  assert.equal(warmSwitch.loading, false)
+  assert.equal(warmSwitch.items.length, 6)
+  assert.equal(warmSwitch.items.find((i) => i.number === 7)?.title, 'Build the billing export')
+  assert.equal(calls.some((c) => c[0] === 'bot' && c[1] === 'list'), false)
+
+  // Background revalidation completes and updates the board seamlessly.
+  const updatedCounts: Record<string, number> = {}
+  for (const row of atlasItems) updatedCounts[String(row.status)] = (updatedCounts[String(row.status)] ?? 0) + 1
+  pendingAtlasReval.resolve(
+    JSON.stringify({ ok: true, result: { botName: BOT, items: atlasItems, counts: updatedCounts } })
+  )
+  await main.currentBoard()!.getSnapshot()
+  const refreshedAtlas = await worker.request('board.snapshot', {})
+  assert.equal(refreshedAtlas.items.find((i) => i.number === 7)?.title, 'Updated billing export')
+})
+
+test('rapid bot switching aborts superseded CLI fetches and blocks stale out-of-order updates', async () => {
+  const thirdBot = 'Zephyr'
+  const bots = [BOT, OTHER_BOT, thirdBot]
+  const signals = new Map<string, AbortSignal | undefined>()
+  const gates = new Map<string, ReturnType<typeof deferred<string>>>()
+
+  main.setDepsForTesting({
+    runner: async (args, options) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { bots: bots.map((name, i) => ({ id: `bot-${i}`, name, agent: 'claude', paused: false })) }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const botName = args[args.indexOf('--bot') + 1]!
+        const gate = gates.get(botName)
+        if (gate) {
+          signals.set(botName, options?.signal)
+          const stdout = await gate.promise
+          return { stdout, stderr: '', exitCode: 0 }
+        }
+        const rows = [
+          { ...rawItems()[0]!, number: 1, owner: { botId: 'bot-0', name: botName }, title: `${botName} item` }
+        ]
+        return {
+          stdout: JSON.stringify({ ok: true, result: { botName, items: rows, counts: { in_progress: 1 } } }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      return { stdout: '', stderr: 'unexpected', exitCode: 2 }
+    },
+    fetch: async () => ({ status: 200, text: async () => '' }),
+    sleep: async () => undefined,
+    now: () => T0,
+    newId: () => 'id1',
+    setTimer: () => 1,
+    clearTimer: () => undefined
+  })
+
+  worker = await mountWorker(main)
+  await worker.request('board.snapshot', {})
+
+  // Gate both OTHER_BOT and thirdBot so we can force out-of-order resolution.
+  const novaGate = deferred<string>()
+  const zephyrGate = deferred<string>()
+  gates.set(OTHER_BOT, novaGate)
+  gates.set(thirdBot, zephyrGate)
+
+  await worker.request('board.selectBot', { bot: OTHER_BOT })
+  const postsBeforeZephyr = worker.posts.length
+  await worker.request('board.selectBot', { bot: thirdBot })
+
+  // Switching to Zephyr immediately aborted Nova's in-flight CLI request.
+  assert.equal(signals.get(OTHER_BOT)?.aborted, true)
+  assert.equal(signals.get(thirdBot)?.aborted, false)
+
+  // Resolve Zephyr first, then resolve stale Nova afterwards.
+  const makeResp = (name: string, title: string) =>
+    JSON.stringify({
+      ok: true,
+      result: {
+        botName: name,
+        items: [{ ...rawItems()[0]!, number: 10, owner: { botId: 'b', name }, title }],
+        counts: { in_progress: 1 }
+      }
+    })
+  zephyrGate.resolve(makeResp(thirdBot, 'Zephyr final item'))
+  await main.currentBoard()!.getSnapshot()
+  novaGate.resolve(makeResp(OTHER_BOT, 'Stale Nova item'))
+  await new Promise((r) => setTimeout(r, 0))
+
+  const finalSnap = await worker.request('board.snapshot', {})
+  assert.equal(finalSnap.bot, thirdBot)
+  assert.equal(finalSnap.items[0]?.title, 'Zephyr final item')
+  const postsAfterZephyr = worker.posts.slice(postsBeforeZephyr)
+  assert.equal(
+    postsAfterZephyr.some((p) => (p.payload as { bot?: string })?.bot === OTHER_BOT),
+    false
+  )
+})
+
+test('background poll refreshes quietly without flashing loading: true', async () => {
+  const timers = new Map<number, () => void>()
+  let nextId = 0
+  let gate: ReturnType<typeof deferred<string>> | null = null
+
+  main.setDepsForTesting({
+    runner: async (args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({ ok: true, result: { bots: [{ id: 'bot-0', name: BOT, agent: 'claude', paused: false }] } }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        if (gate) return { stdout: await gate.promise, stderr: '', exitCode: 0 }
+        const rows = rawItems()
+        return {
+          stdout: JSON.stringify({ ok: true, result: { botName: BOT, items: rows, counts: { in_progress: 1 } } }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      return { stdout: '', stderr: 'unexpected', exitCode: 2 }
+    },
+    fetch: async () => ({ status: 200, text: async () => '' }),
+    sleep: async () => undefined,
+    now: () => T0,
+    newId: () => 'id1',
+    setTimer: (fn) => {
+      const id = ++nextId
+      timers.set(id, fn)
+      return id
+    },
+    clearTimer: (h) => void timers.delete(h as number)
+  })
+
+  worker = await mountWorker(main)
+  await worker.request('board.snapshot', {})
+  const beforePosts = worker.posts.length
+  gate = deferred<string>()
+  // Fire the scheduled poll timer.
+  const [pollFn] = [...timers.values()]
+  pollFn!()
+  await new Promise((r) => setTimeout(r, 0))
+  // While the quiet poll is in flight, no `loading: true` snapshot is posted.
+  const midPosts = worker.posts.slice(beforePosts)
+  assert.equal(
+    midPosts.some((p) => (p.payload as { loading?: boolean })?.loading === true),
+    false
+  )
+  gate.resolve(JSON.stringify({ ok: true, result: { botName: BOT, items: rawItems(), counts: { in_progress: 1 } } }))
+  await main.currentBoard()!.getSnapshot()
+})
+
+test('background pre-warm populates botCache and botSummaries for <=4 bots without loading flicker', async () => {
+  const bots = [BOT, OTHER_BOT]
+  const timers = new Map<number, { fn: () => void; ms: number }>()
+  let nextTimer = 0
+  let novaRevalGate: ReturnType<typeof deferred<string>> | null = null
+  const novaRows: Record<string, unknown>[] = [
+    { ...rawItems()[1]!, number: 42, owner: { botId: 'bot-1', name: OTHER_BOT }, title: 'Nova urgent decision' }
+  ]
+
+  main.setDepsForTesting({
+    runner: async (args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { bots: bots.map((name, i) => ({ id: `bot-${i}`, name, agent: 'claude', paused: false })) }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const botName = args[args.indexOf('--bot') + 1]
+        if (botName === OTHER_BOT) {
+          if (novaRevalGate) return { stdout: await novaRevalGate.promise, stderr: '', exitCode: 0 }
+          return {
+            stdout: JSON.stringify({ ok: true, result: { botName, items: novaRows, counts: { needs_you: 1 } } }),
+            stderr: '',
+            exitCode: 0
+          }
+        }
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { botName, items: rawItems(), counts: { needs_you: 1, in_progress: 1, waiting: 1, planned: 1, done: 1, canceled: 1 } }
+          }),
+          stderr: '',
+          exitCode: 0
+        }
+      }
+      return { stdout: '', stderr: 'unexpected', exitCode: 2 }
+    },
+    fetch: async () => ({ status: 200, text: async () => '' }),
+    sleep: async () => undefined,
+    now: () => T0,
+    newId: () => 'id1',
+    setTimer: (fn, ms) => {
+      const id = ++nextTimer
+      timers.set(id, { fn, ms })
+      return id
+    },
+    clearTimer: (h) => void timers.delete(h as number)
+  })
+
+  worker = await mountWorker(main)
+  const snap = await worker.request('board.snapshot', {})
+  assert.deepEqual(snap.botSummaries?.[BOT], { open: 4, needs_you: 1, in_progress: 1 })
+  assert.equal(snap.botSummaries?.[OTHER_BOT], undefined)
+
+  // Pre-warm timer was scheduled for the sibling bot.
+  const prewarm = [...timers.values()].find((t) => t.ms === PREWARM_DELAY_MS)
+  assert.ok(prewarm)
+  const postsBefore = worker.posts.length
+  prewarm.fn()
+  await new Promise((r) => setTimeout(r, 10))
+
+  // Pre-warm published updated botSummaries without ever flashing loading: true.
+  const prewarmPosts = worker.posts.slice(postsBefore)
+  assert.equal(prewarmPosts.some((p) => (p.payload as { loading?: boolean })?.loading === true), false)
+  const afterPrewarm = await worker.request('board.snapshot', {})
+  assert.deepEqual(afterPrewarm.botSummaries?.[OTHER_BOT], { open: 1, needs_you: 1, in_progress: 0 })
+
+  // Very first switch to OTHER_BOT is now an instant warm cache hit (loading: false, items present)!
+  novaRevalGate = deferred<string>()
+  const firstSwitch = await worker.request('board.selectBot', { bot: OTHER_BOT })
+  assert.equal(firstSwitch.bot, OTHER_BOT)
+  assert.equal(firstSwitch.loading, false)
+  assert.equal(firstSwitch.fetchedAt, T0)
+  assert.equal(firstSwitch.items[0]?.title, 'Nova urgent decision')
+
+  novaRevalGate.resolve(
+    JSON.stringify({ ok: true, result: { botName: OTHER_BOT, items: novaRows, counts: { needs_you: 1 } } })
+  )
+  await main.currentBoard()!.getSnapshot()
+})
+
+test('background pre-warm is skipped when there are 5 or more bots', async () => {
+  const fiveBots = [BOT, OTHER_BOT, 'Zephyr', 'Echo', 'Orion']
+  const h = harness({ bots: fiveBots })
+  worker = await mountWorker(main)
+  await worker.request('board.snapshot', {})
+  assert.equal([...h.timers.values()].some((t) => t.ms === PREWARM_DELAY_MS), false)
 })

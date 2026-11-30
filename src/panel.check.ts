@@ -83,6 +83,59 @@ export default defineCheck({
     persisted: { plugin: { filter: 'closed' } },
     requests: { 'board.snapshot': () => sampleSnapshot() }
   },
+  // 1-click Bot Pill Strip (2-4 bots) with cached per-bot counts, amber warning outline on an
+  // inactive bot that needs you, and a paused bot pill.
+  bot_pill_strip_needs_you: {
+    theme: 'dark',
+    requests: {
+      'board.snapshot': () =>
+        sampleSnapshot({
+          bots: [
+            { name: BOT, agent: 'claude', paused: false },
+            { name: 'Nova', agent: 'codex', paused: false },
+            { name: 'Echo', agent: 'claude', paused: true }
+          ],
+          botSummaries: {
+            [BOT]: { open: 4, needs_you: 1, in_progress: 1 },
+            Nova: { open: 3, needs_you: 2, in_progress: 1 }
+          }
+        })
+    }
+  },
+  // Two bots on the same agent (Rotta & ayuta on antigravity) get distinct, collision-free icons
+  // while keeping amber needs-you warning styling without erasing each bot's own icon.
+  bot_pill_strip_same_agent: {
+    theme: 'dark',
+    requests: {
+      'board.snapshot': () =>
+        sampleSnapshot({
+          bot: 'Rotta',
+          bots: [
+            { name: 'Rotta', agent: 'antigravity', paused: false },
+            { name: 'ayuta', agent: 'antigravity', paused: false }
+          ],
+          botSummaries: {
+            Rotta: { open: 4, needs_you: 1, in_progress: 1 },
+            ayuta: { open: 2, needs_you: 1, in_progress: 0 }
+          }
+        })
+    }
+  },
+  // 5+ bots automatically fall back from the pill strip to `<Select label="Bot">`.
+  many_bots_select: {
+    requests: {
+      'board.snapshot': () =>
+        sampleSnapshot({
+          bots: [
+            { name: BOT, agent: 'claude', paused: false },
+            { name: 'Nova', agent: 'codex', paused: false },
+            { name: 'Zephyr', agent: 'claude', paused: false },
+            { name: 'Echo', agent: 'codex', paused: false },
+            { name: 'Orion', agent: 'claude', paused: false }
+          ]
+        })
+    }
+  },
   refresh_error: {
     requests: {
       'board.snapshot': () =>

@@ -35,13 +35,18 @@ import {
   type PanelContext
 } from 'orca'
 import {
+  BOT_STRIP_MAX,
   FILTERS,
   KPI_LANES,
   activityFreshness,
+  botAvatarIcons,
+  botPillLabel,
+  botPillTooltip,
   cardBorder,
   filterCount,
   filterItems,
   laneStyle,
+  setupCommand,
   statusChip,
   workerChip,
   type ChipSpec,
@@ -51,6 +56,7 @@ import {
 import { demoteHeadings, linkLabel, previewMarkdown, urlOfRef } from './markdown'
 import './protocol'
 import {
+  emptyCounts,
   isOpenStatus,
   type ActionKind,
   type ActionRequest,
@@ -80,6 +86,8 @@ const MICRO_EVENTS = new Set(['status', 'linked', 'made'])
 const snapshot = atom<Snapshot | null>(null)
 const loadError = atom<string | null>(null)
 const refreshing = atom(false)
+/** Target bot during an in-flight switch; keeps `<Select>` locked on the chosen bot and drops stale pushes. */
+const pendingBot = atom<string | null>(null)
 const filter = atom<FilterKey>('filter', 'open', { persist: 'plugin' })
 const query = atom('query', '')
 const expanded = atom<number | null>('expanded', null, { persist: 'plugin' })
@@ -95,6 +103,13 @@ const openEvents = atom<Record<string, boolean>>({})
 const webhookDraft = atom('')
 const webhookMessage = atom<Message | null>(null)
 const savingWebhook = atom(false)
+
+/** Panel-local per-bot cache & sequence guards, reset on every mount in `setup`. */
+let botSnapshots = new Map<string, Snapshot>()
+let switchSeq = 0
+let refreshInFlight = 0
+let detailEpoch = 0
+let lastSnapshotJson = ''
 
 function errorText(err: unknown): string {
   if (err && typeof err === 'object' && 'message' in err && typeof err.message === 'string') return err.message
@@ -123,19 +138,43 @@ function clearDrafts(prefix: string): void {
 
 // ---------- worker calls ----------
 
+function resetBotScopedState(): void {
+  detailEpoch += 1
+  set(expanded, null)
+  set(setupOpen, null)
+  set(details, {})
+  set(modes, {})
+  set(drafts, {})
+  set(messages, {})
+  set(busy, {})
+  set(openEvents, {})
+  set(webhookMessage, null)
+}
+
 function applySnapshot(next: Snapshot): void {
+  const waitingFor = read(pendingBot)
+  // Drop stale `board.updated` events from the previous bot while switching to a new one.
+  if (waitingFor !== null && next.bot !== waitingFor) return
+
+  if (next.bot && next.fetchedAt !== null) {
+    botSnapshots.set(next.bot, next)
+  }
+  if (waitingFor !== null && next.bot === waitingFor) {
+    set(pendingBot, null)
+  }
+
+  const nextJson = JSON.stringify(next)
   const previous = read(snapshot)
+  if (nextJson === lastSnapshotJson && previous !== null) {
+    set(loadError, null)
+    return
+  }
+  lastSnapshotJson = nextJson
   set(snapshot, next)
   set(loadError, null)
   if (previous && previous.bot !== next.bot) {
     // Item numbers mean another item on another bot: drop everything tied to the old bot's items.
-    set(expanded, null)
-    set(details, {})
-    set(modes, {})
-    set(drafts, {})
-    set(messages, {})
-    set(busy, {})
-    set(openEvents, {})
+    resetBotScopedState()
     return
   }
   const open = read(expanded)
@@ -158,37 +197,111 @@ async function loadSnapshot(): Promise<void> {
 }
 
 async function refresh(): Promise<void> {
+  refreshInFlight += 1
   set(refreshing, true)
   try {
     applySnapshot(await plugin.request('board.refresh', {}, { timeoutMs: 90_000 }))
   } catch (err) {
     set(loadError, errorText(err))
   } finally {
-    set(refreshing, false)
+    refreshInFlight = Math.max(0, refreshInFlight - 1)
+    if (refreshInFlight === 0) set(refreshing, false)
   }
 }
 
 async function selectBot(bot: string): Promise<void> {
-  set(expanded, null)
-  set(details, {})
-  set(refreshing, true)
+  const target = bot.trim()
+  const current = read(snapshot)
+  const activeBot = read(pendingBot) ?? current?.bot ?? null
+  if (!target || target === activeBot) return
+
+  const seq = ++switchSeq
+  if (current?.bot && current.fetchedAt !== null) {
+    botSnapshots.set(current.bot, current)
+  }
+  set(pendingBot, target)
+  resetBotScopedState()
+
+  // Optimistically switch the bot switcher and board right away so the control never snaps back
+  // while the worker switches. When the worker has already pre-warmed `target` (indicated by
+  // `botSummaries[target]`), keep the current body for the ~1 ms RPC round-trip so we don't flash
+  // a skeleton right before cached items land.
+  if (current) {
+    const cached = botSnapshots.get(target)
+    const workerWarm = Boolean(current.botSummaries?.[target])
+    const summaries = {
+      ...(current.botSummaries ?? {}),
+      ...(current.bot && current.fetchedAt !== null
+        ? {
+            [current.bot]: {
+              open: current.counts.open,
+              needs_you: current.counts.needs_you,
+              in_progress: current.counts.in_progress
+            }
+          }
+        : {})
+    }
+    if (cached) {
+      const optimistic: Snapshot = {
+        ...cached,
+        bots: current.bots,
+        botSummaries: summaries,
+        pollIntervalSec: current.pollIntervalSec,
+        notices: current.notices,
+        error: null,
+        loading: false
+      }
+      lastSnapshotJson = JSON.stringify(optimistic)
+      set(snapshot, optimistic)
+      set(loadError, null)
+    } else if (!workerWarm) {
+      const optimistic: Snapshot = {
+        ...current,
+        bot: target,
+        botSummaries: summaries,
+        items: [],
+        counts: emptyCounts(),
+        truncated: false,
+        fetchedAt: null,
+        loading: true,
+        error: null,
+        actionWebhookConfigured: false,
+        actionWebhookPreview: null,
+        pending: [],
+        setupCommand: setupCommand(target)
+      }
+      lastSnapshotJson = JSON.stringify(optimistic)
+      set(snapshot, optimistic)
+      set(loadError, null)
+    }
+  }
+
   try {
-    applySnapshot(await plugin.request('board.selectBot', { bot }, { timeoutMs: 90_000 }))
+    const result = await plugin.request('board.selectBot', { bot: target }, { timeoutMs: 90_000 })
+    if (seq !== switchSeq) return
+    applySnapshot(result)
   } catch (err) {
+    if (seq !== switchSeq) return
+    set(pendingBot, null)
+    if (current) {
+      lastSnapshotJson = JSON.stringify(current)
+      set(snapshot, current)
+    }
     set(loadError, errorText(err))
-  } finally {
-    set(refreshing, false)
   }
 }
 
 async function loadDetail(number: number): Promise<void> {
+  const epoch = detailEpoch
   const key = String(number)
   const prev = read(details)[key]
   patch<DetailState>(details, key, { loading: true, data: prev?.data ?? null, error: null })
   try {
     const data = await plugin.request('board.detail', { number })
+    if (epoch !== detailEpoch) return
     patch<DetailState>(details, key, { loading: false, data, error: null })
   } catch (err) {
+    if (epoch !== detailEpoch) return
     patch<DetailState>(details, key, { loading: false, data: prev?.data ?? null, error: errorText(err) })
   }
 }
@@ -257,7 +370,20 @@ async function saveWebhook(clear: boolean): Promise<void> {
 }
 
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('board.updated', (next) => applySnapshot(next)))
+  botSnapshots = new Map()
+  switchSeq = 0
+  refreshInFlight = 0
+  detailEpoch = 0
+  lastSnapshotJson = ''
+  ctx.subscriptions.push(
+    plugin.on('board.updated', (next) => applySnapshot(next)),
+    {
+      dispose: () => {
+        botSnapshots.clear()
+        lastSnapshotJson = ''
+      }
+    }
+  )
   void loadSnapshot()
   const open = read(expanded)
   if (open !== null) void loadDetail(open)
@@ -265,14 +391,64 @@ export function setup(ctx: PanelContext): void {
 
 // ---------- pieces ----------
 
+function botSwitcher(snap: Snapshot, currentBot: string | null) {
+  if (snap.bots.length <= 1) return null
+  if (snap.bots.length <= BOT_STRIP_MAX) {
+    const avatars = botAvatarIcons(snap.bots)
+    return (
+      <Box
+        key="bot-strip"
+        direction="row"
+        gap="xs"
+        wrap
+        align="center"
+        border
+        background="muted"
+        radius="md"
+        padding="xs"
+      >
+        {snap.bots.map((b) => {
+          const active = b.name === currentBot
+          const summary = snap.botSummaries?.[b.name]
+          const hasNeedsYou = !b.paused && (summary?.needs_you ?? 0) > 0
+          const avatarIcon = avatars.get(b.name) ?? 'rocket'
+          return (
+            <Button
+              key={`bot-${b.name}`}
+              size="sm"
+              variant={active ? 'solid' : hasNeedsYou ? 'outline' : 'ghost'}
+              tone={active ? 'accent' : hasNeedsYou ? 'warning' : 'neutral'}
+              icon={b.paused ? 'pause' : avatarIcon}
+              tooltip={botPillTooltip(b, summary, active)}
+              onPress={() => void selectBot(b.name)}
+            >
+              {botPillLabel(b, summary)}
+            </Button>
+          )
+        })}
+      </Box>
+    )
+  }
+  return (
+    <Select
+      key="bot-select"
+      label="Bot"
+      value={currentBot ?? ''}
+      options={snap.bots.map((b) => ({ value: b.name, label: b.paused ? `${b.name} (paused)` : b.name }))}
+      onChange={(value) => void selectBot(value)}
+    />
+  )
+}
+
 function header(snap: Snapshot) {
   const busyNow = snap.loading || read(refreshing)
+  const currentBot = read(pendingBot) ?? snap.bot
   return (
     <Stack gap="xs">
       <Row justify="between" align="center">
         <Row gap="xs" align="center" wrap>
           <Heading level={2}>Bot Items</Heading>
-          {snap.bot ? <Badge tone="neutral">{snap.bot}</Badge> : null}
+          {currentBot ? <Badge tone="neutral">{currentBot}</Badge> : null}
         </Row>
         <Row gap="xs" align="center">
           {busyNow ? <Spinner label="Refreshing" labelHidden /> : null}
@@ -290,14 +466,7 @@ function header(snap: Snapshot) {
         {snap.fetchedAt !== null ? <RelativeTime at={snap.fetchedAt} /> : null}
         {` · auto-refresh every ${snap.pollIntervalSec}s`}
       </Text>
-      {snap.bots.length > 1 ? (
-        <Select
-          label="Bot"
-          value={snap.bot ?? ''}
-          options={snap.bots.map((b) => ({ value: b.name, label: b.paused ? `${b.name} (paused)` : b.name }))}
-          onChange={(value) => void selectBot(value)}
-        />
-      ) : null}
+      {botSwitcher(snap, currentBot)}
     </Stack>
   )
 }
@@ -1151,6 +1320,8 @@ export default function Panel() {
         snap.fetchedAt !== null ? (
           <EmptyState icon="layers" title="No bots yet" description="Create a bot in Orca, then refresh." />
         ) : null
+      ) : snap.loading && snap.fetchedAt === null ? (
+        <Skeleton lines={4} label={`Loading ${snap.bot} items`} />
       ) : (
         <Stack gap="md">
           {summary(snap)}

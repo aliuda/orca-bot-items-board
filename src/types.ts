@@ -13,6 +13,13 @@ export interface BotInfo {
   paused: boolean
 }
 
+/** Compact per-bot counts cached by the worker for the 1-click bot switcher. */
+export interface BotSummary {
+  open: number
+  needs_you: number
+  in_progress: number
+}
+
 export interface DecisionReply {
   label: string
   detail: string | null
@@ -130,6 +137,8 @@ export interface Notice {
 export interface Snapshot {
   bots: BotInfo[]
   bot: string | null
+  /** Cached per-bot counts (open / needs_you / in_progress), populated as bots load or pre-warm. */
+  botSummaries?: Record<string, BotSummary>
   items: ItemSummary[]
   counts: Counts
   /** True when the item list hit the page cap and older items were left out. */

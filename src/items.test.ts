@@ -2,6 +2,12 @@ import { assert, test } from 'orca/testing'
 import { liveBoardSnapshot, sampleItems, T0 } from './fixtures'
 import {
   activityFreshness,
+  BOT_AVATAR_ICONS,
+  BOT_STRIP_MAX,
+  botAvatarIcon,
+  botAvatarIcons,
+  botPillLabel,
+  botPillTooltip,
   cardBorder,
   filterCount,
   filterItems,
@@ -177,4 +183,40 @@ test('card hairline and activity freshness follow live work', () => {
   assert.equal(activityFreshness(item(19), T0), 'live')
   assert.equal(activityFreshness(item(17), T0), 'recent')
   assert.equal(activityFreshness(item(13), T0), 'stale')
+})
+
+test('bot pill labels and tooltips format cached counts, paused bots and uncached bots', () => {
+  assert.equal(BOT_STRIP_MAX, 4)
+  const bot = { name: 'Atlas', agent: 'claude', paused: false }
+  const paused = { name: 'OldBot', agent: 'codex', paused: true }
+  assert.equal(botPillLabel(bot, undefined), 'Atlas')
+  assert.equal(botPillLabel(bot, { open: 4, needs_you: 1, in_progress: 2 }), 'Atlas · ● 1')
+  assert.equal(botPillLabel(bot, { open: 3, needs_you: 0, in_progress: 1 }), 'Atlas · 3')
+  assert.equal(botPillLabel(bot, { open: 0, needs_you: 0, in_progress: 0 }), 'Atlas')
+  assert.equal(botPillLabel(paused, { open: 2, needs_you: 1, in_progress: 0 }), 'OldBot (paused)')
+
+  assert.equal(
+    botPillTooltip(bot, { open: 4, needs_you: 1, in_progress: 2 }, false),
+    'Atlas · claude · 1 needs you, 2 active'
+  )
+  assert.equal(botPillTooltip(bot, { open: 0, needs_you: 0, in_progress: 0 }, true), 'Atlas · claude · all clear')
+  assert.equal(botPillTooltip(bot, undefined, false), 'Atlas · claude · click to switch')
+  assert.equal(botPillTooltip(paused, undefined, false), 'OldBot · codex · paused · click to switch')
+})
+
+test('botAvatarIcons assigns deterministic, collision-free non-status icons even on the same agent', () => {
+  assert.equal(botAvatarIcon('Rotta'), botAvatarIcon('rotta'))
+  const sameAgentBots = [
+    { name: 'Rotta', agent: 'antigravity', paused: false },
+    { name: 'ayuta', agent: 'antigravity', paused: false },
+    { name: 'Atlas', agent: 'antigravity', paused: false },
+    { name: 'Nova', agent: 'antigravity', paused: false }
+  ]
+  const map = botAvatarIcons(sameAgentBots)
+  const chosen = sameAgentBots.map((b) => map.get(b.name)!)
+  assert.equal(new Set(chosen).size, sameAgentBots.length)
+  for (const icon of chosen) {
+    assert.ok(BOT_AVATAR_ICONS.includes(icon))
+    assert.ok(!['bot', 'bell', 'pause', 'warning', 'error', 'check'].includes(icon))
+  }
 })
